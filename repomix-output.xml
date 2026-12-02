@@ -1,0 +1,1949 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+.commandcode/
+  taste/
+    taste.md
+scripts/
+  run-tests.js
+src/
+  config/
+    redis.js
+  handlers/
+    crashTest.js
+    failTest.js
+    index.js
+    sendEmail.js
+  middleware/
+    apiKeyAuth.js
+  routes/
+    jobRoutes.js
+    projectRoutes.js
+  services/
+    scripts/
+      claimJob.lua
+      createJob.lua
+      promoteJob.lua
+      recoverJob.lua
+      retryDeadJob.lua
+    project.js
+    queue.js
+    recovery.js
+    scheduler.js
+  workers/
+    index.js
+    worker.js
+  app.js
+  server.js
+  test.js
+tests/
+  fixtures/
+    crash-handler-preload.js
+  harbor.integration.test.js
+.gitignore
+docker-compose.yml
+package.json
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path=".commandcode/taste/taste.md">
+- Prefers the assistant to handle mundane and repetitive backend tasks while they focus on learning backend development. Confidence: 0.94
+</file>
+
+<file path="scripts/run-tests.js">
+const { spawn, spawnSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+const path = require("node:path");
+
+const root = path.resolve(__dirname, "..");
+const containerName = `harbor-test-redis-${process.pid}-${randomUUID().slice(0, 8)}`;
+let testProcess;
+
+function runDocker(args, options = {}) {
+    return spawnSync("docker", args, {
+        cwd: root,
+        encoding: "utf8",
+        windowsHide: true,
+        ...options
+    });
+}
+
+function assertDockerSucceeded(result, action) {
+    if (result.error || result.status !== 0) {
+        throw new Error(
+            `Docker ${action} failed: ${result.error?.message || result.stderr || result.stdout}`
+        );
+    }
+}
+
+function waitForProcess(child) {
+    return new Promise((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+}
+
+async function waitForRedis(containerName) {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+        const result = runDocker(["exec", containerName, "redis-cli", "ping"]);
+
+        if (result.status === 0 && result.stdout.trim() === "PONG") {
+            return;
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 250));
+    }
+
+    throw new Error("The isolated test Redis container did not become ready.");
+}
+
+async function main() {
+    const started = runDocker([
+        "run",
+        "--rm",
+        "--detach",
+        "--name",
+        containerName,
+        "--publish",
+        "127.0.0.1::6379",
+        "redis:7-alpine"
+    ]);
+    assertDockerSucceeded(started, "test Redis startup");
+
+    const portResult = runDocker(["port", containerName, "6379/tcp"]);
+    assertDockerSucceeded(portResult, "test Redis port lookup");
+
+    const match = portResult.stdout.trim().match(/:(\d+)\s*$/);
+    if (!match) {
+        throw new Error(`Could not read the isolated Redis port: ${portResult.stdout.trim()}`);
+    }
+
+    const redisUrl = `redis://127.0.0.1:${match[1]}`;
+    await waitForRedis(containerName);
+
+    const vitestPath = path.join(root, "node_modules", "vitest", "vitest.mjs");
+    testProcess = spawn(
+        process.execPath,
+        [vitestPath, "run", "--maxWorkers=1", "--testTimeout=60000", "--hookTimeout=15000"],
+        {
+            cwd: root,
+            env: {
+                ...process.env,
+                REDIS_URL: redisUrl,
+                HARBOR_TEST_REDIS_URL: redisUrl,
+                HARBOR_TEST_REDIS_GUARD: containerName
+            },
+            stdio: "inherit",
+            windowsHide: true
+        }
+    );
+
+    const result = await waitForProcess(testProcess);
+    testProcess = null;
+
+    if (result.code !== 0) {
+        process.exitCode = result.code || 1;
+    }
+}
+
+async function cleanup() {
+    if (testProcess && testProcess.exitCode === null) {
+        testProcess.kill();
+        await new Promise(resolve => testProcess.once("exit", resolve));
+    }
+
+    // This name is generated for this invocation and cannot match Harbor's dev Redis container.
+    const stopped = runDocker(["stop", containerName]);
+    if (stopped.status !== 0) {
+        runDocker(["rm", "--force", containerName]);
+    }
+}
+
+main()
+    .catch(error => {
+        console.error(error.message);
+        process.exitCode = 1;
+    })
+    .finally(cleanup);
+
+process.once("SIGINT", () => {
+    if (testProcess && testProcess.exitCode === null) {
+        testProcess.kill();
+    }
+});
+</file>
+
+<file path="src/config/redis.js">
+const { createClient } = require("redis");
+
+const redis = createClient({
+    url: process.env.REDIS_URL || "redis://localhost:6379"
+});
+
+redis.on("error", (err) => {
+    console.error("Redis error:", err);
+});
+
+async function connectRedis() {
+    await redis.connect();
+    console.log("Connected to Redis");
+}
+
+module.exports = { redis, connectRedis };
+</file>
+
+<file path="src/handlers/crashTest.js">
+
+</file>
+
+<file path="src/handlers/failTest.js">
+async function failTest(data) {
+    console.log("Executing failure test...");
+    throw new Error("Intentional failure for Harbor testing");
+}
+
+module.exports = failTest;
+</file>
+
+<file path="src/handlers/index.js">
+const sendEmail = require("./sendEmail");
+const failTest = require("./failTest");
+const crashTest = require("./crashTest");
+
+
+const handlers = {
+    "send-email": sendEmail,
+    "fail-test": failTest,
+    "crash-test": crashTest
+};
+
+module.exports = handlers;
+</file>
+
+<file path="src/handlers/sendEmail.js">
+async function sendEmail(data) {
+    console.log(`Started: ${data.to} at ${Date.now()}`);
+
+    await new Promise(resolve => setTimeout(resolve, 5000));
+
+    console.log(`Finished: ${data.to} at ${Date.now()}`);
+}
+
+module.exports = sendEmail;
+</file>
+
+<file path="src/middleware/apiKeyAuth.js">
+const { hashApiKey } = require("../services/project");
+const { redis } = require("../config/redis");
+
+async function apiKeyAuth(req, res, next) {
+    try {
+        const authHeader = req.headers.authorization;
+
+        if (!authHeader || !authHeader.startsWith("Bearer ")) {
+            return res.status(401).json({
+                error: "API key required"
+            });
+        }
+
+        const apiKey = authHeader.split(" ")[1];
+        const hashedKey = hashApiKey(apiKey);
+
+        const projectId = await redis.get(
+            `harbor:apikey:${hashedKey}`
+        );
+
+        if (!projectId) {
+            return res.status(401).json({
+                error: "Invalid API key"
+            });
+        }
+
+        req.projectId = projectId;
+
+        next();
+
+    } catch (error) {
+        console.error("API authentication error:", error);
+
+        res.status(500).json({
+            error: "Authentication failed"
+        });
+    }
+}
+
+module.exports = apiKeyAuth;
+</file>
+
+<file path="src/routes/jobRoutes.js">
+const express = require("express");
+const router = express.Router();
+
+const apiKeyAuth = require("../middleware/apiKeyAuth");
+
+const {
+    addJob,
+    getJob,
+    getDeadJobs,
+    retryDeadJob
+} = require("../services/queue");
+
+router.use(apiKeyAuth);
+
+// Submit a new job
+router.post("/", async (req, res) => {
+    try {
+        const { name, data, idempotencyKey } = req.body || {};
+
+        if (typeof name !== "string" || name.trim().length === 0 || data === undefined || data === null) {
+            return res.status(400).json({
+                error: "Job name and data are required"
+            });
+        }
+
+        const jobId = await addJob(
+            req.projectId,
+            name,
+            data,
+            idempotencyKey
+        );
+
+        res.status(201).json({
+            jobId,
+            status: "waiting"
+        });
+
+    } catch (error) {
+        if (error.statusCode === 409) {
+            return res.status(409).json({
+                error: error.message
+            });
+        }
+
+        console.error("Job creation error:", error);
+
+        res.status(500).json({
+            error: "Failed to create job"
+        });
+    }
+});
+
+// Get this project's dead jobs
+router.get("/dead", async (req, res) => {
+    try {
+        const jobs = await getDeadJobs(req.projectId);
+
+        res.status(200).json({
+            count: jobs.length,
+            jobs
+        });
+
+    } catch (error) {
+        console.error("Dead jobs retrieval error:", error);
+
+        res.status(500).json({
+            error: "Failed to retrieve dead jobs"
+        });
+    }
+});
+
+// Get a specific job
+router.get("/:jobId", async (req, res) => {
+    try {
+        const job = await getJob(
+            req.params.jobId,
+            req.projectId
+        );
+
+        if (!job) {
+            return res.status(404).json({
+                error: "Job not found"
+            });
+        }
+
+        res.status(200).json({ job });
+
+    } catch (error) {
+        console.error("Job retrieval error:", error);
+
+        res.status(500).json({
+            error: "Failed to retrieve job"
+        });
+    }
+});
+
+// Retry a dead job
+router.post("/:jobId/retry", async (req, res) => {
+    try {
+        const success = await retryDeadJob(
+            req.params.jobId,
+            req.projectId
+        );
+
+        if (!success) {
+            return res.status(404).json({
+                error: "Job not found or not eligible for retry"
+            });
+        }
+
+        res.status(200).json({
+            message: "Job moved back to waiting queue",
+            jobId: req.params.jobId,
+            status: "waiting"
+        });
+
+    } catch (error) {
+        console.error("Job retry error:", error);
+
+        res.status(500).json({
+            error: "Failed to retry job"
+        });
+    }
+});
+
+module.exports = router;
+</file>
+
+<file path="src/routes/projectRoutes.js">
+const express = require("express");
+const router = express.Router();
+
+const { createProject } = require("../services/project");
+
+router.post("/", async (req, res) => {
+    try {
+        const { name } = req.body;
+
+        if (!name || typeof name !== "string") {
+            return res.status(400).json({
+                error: "Project name is required"
+            });
+        }
+
+        const project = await createProject(name);
+
+        res.status(201).json({
+            message: "Project created successfully",
+            project
+        });
+
+    } catch (error) {
+        console.error("Project creation failed:", error);
+
+        res.status(500).json({
+            error: "Failed to create project"
+        });
+    }
+});
+
+module.exports = router;
+</file>
+
+<file path="src/services/scripts/claimJob.lua">
+-- Discard stale or duplicate queue entries until a live waiting job is found.
+local jobId = nil
+local jobKey = nil
+
+while true do
+    jobId = redis.call("LPOP", KEYS[1])
+
+    if not jobId then
+        return nil
+    end
+
+    jobKey = "harbor:job:" .. jobId
+    local status = redis.call("HGET", jobKey, "status")
+
+    if status == "waiting" then
+        break
+    end
+end
+
+-- 2. Prepare ownership information
+local ownershipToken = ARGV[1]
+local leaseExpiry = ARGV[2]
+
+-- 4. Move job into processing
+redis.call("LREM", KEYS[2], 0, jobId)
+redis.call("RPUSH", KEYS[2], jobId)
+
+-- 5. Assign ownership and status
+redis.call(
+    "HSET",
+    jobKey,
+    "status", "processing",
+    "ownershipToken", ownershipToken
+)
+
+-- 6. Create its lease
+redis.call("ZADD", KEYS[3], leaseExpiry, jobId)
+
+return jobId
+</file>
+
+<file path="src/services/scripts/createJob.lua">
+local existingJobId = redis.call("GET", KEYS[1])
+
+if existingJobId then
+    local existingRequestHash = redis.call(
+        "HGET",
+        "harbor:job:" .. existingJobId,
+        "requestHash"
+    )
+
+    if existingRequestHash ~= ARGV[6] then
+        return "CONFLICT"
+    end
+
+    return existingJobId
+end
+
+local jobId = ARGV[1]
+
+redis.call("HSET", KEYS[2],
+    "jobId", jobId,
+    "name", ARGV[2],
+    "attempts", "0",
+    "maxAttempts", "3",
+    "createdAt", ARGV[4],
+    "data", ARGV[3],
+    "status", "waiting",
+    "idempotencyKey", ARGV[5],
+    "requestHash", ARGV[6],
+    "projectId", ARGV[7]
+)
+
+redis.call("SET", KEYS[1], jobId)
+redis.call("RPUSH", KEYS[3], jobId)
+
+return jobId
+</file>
+
+<file path="src/services/scripts/promoteJob.lua">
+local jobId = ARGV[1]
+local now = tonumber(ARGV[2])
+
+local retryAt = redis.call("ZSCORE", KEYS[1], jobId)
+
+if not retryAt or tonumber(retryAt) > now then
+    return 0
+end
+
+local status = redis.call("HGET", KEYS[3], "status")
+redis.call("ZREM", KEYS[1], jobId)
+
+if status ~= "delayed" then
+    return 0
+end
+
+redis.call("LREM", KEYS[2], 0, jobId)
+redis.call("RPUSH", KEYS[2], jobId)
+redis.call("HSET", KEYS[3], "status", "waiting")
+
+return 1
+</file>
+
+<file path="src/services/scripts/recoverJob.lua">
+local jobId = ARGV[1]
+local now = tonumber(ARGV[2])
+
+local leaseExpiry = redis.call("ZSCORE", KEYS[1], jobId)
+local status = redis.call("HGET", KEYS[4], "status")
+
+if not leaseExpiry or tonumber(leaseExpiry) > now then
+    return 0
+end
+
+if status ~= "processing" then
+    redis.call("ZREM", KEYS[1], jobId)
+    redis.call("LREM", KEYS[2], 0, jobId)
+    return 0
+end
+
+redis.call("ZREM", KEYS[1], jobId)
+redis.call("LREM", KEYS[2], 0, jobId)
+redis.call("LREM", KEYS[3], 0, jobId)
+redis.call("RPUSH", KEYS[3], jobId)
+redis.call("HSET", KEYS[4], "status", "waiting")
+redis.call("HDEL", KEYS[4], "ownershipToken")
+
+return 1;
+</file>
+
+<file path="src/services/scripts/retryDeadJob.lua">
+local jobId = ARGV[1]
+local projectId = ARGV[2]
+
+-- Check whether the job is in the dead queue
+local isDead = redis.call("LPOS", KEYS[1], jobId)
+
+if not isDead then
+    return 0
+end
+
+-- Check job ownership
+local jobProjectId = redis.call(
+    "HGET",
+    KEYS[2],
+    "projectId"
+)
+
+if jobProjectId ~= projectId then
+    return 0
+end
+
+-- Check job status
+local status = redis.call(
+    "HGET",
+    KEYS[2],
+    "status"
+)
+
+if status ~= "failed" then
+    return 0
+end
+
+-- Remove stale duplicates and any old ownership/queue state before requeueing.
+redis.call("LREM", KEYS[1], 0, jobId)
+redis.call("LREM", KEYS[3], 0, jobId)
+redis.call("ZREM", KEYS[4], jobId)
+redis.call("LREM", KEYS[5], 0, jobId)
+redis.call("ZREM", KEYS[6], jobId)
+
+-- Reset job information
+redis.call(
+    "HSET",
+    KEYS[2],
+    "status", "waiting",
+    "attempts", 0
+)
+
+redis.call(
+    "HDEL",
+    KEYS[2],
+    "failedReason",
+    "deadAt",
+    "ownershipToken"
+)
+
+-- Add back to waiting queue
+redis.call("RPUSH", KEYS[3], jobId)
+
+return 1
+</file>
+
+<file path="src/services/project.js">
+const { randomUUID, randomBytes, createHash } = require("crypto");
+const { redis } = require("../config/redis");
+
+function generateApiKey() {
+    return randomBytes(32).toString("hex");
+}
+
+function hashApiKey(apiKey) {
+    return createHash("sha256")
+        .update(apiKey)
+        .digest("hex");
+}
+
+async function createProject(name) {
+    const projectId = randomUUID();
+    const apiKey = generateApiKey();
+    const hashedKey = hashApiKey(apiKey);
+
+    await redis.hSet(`harbor:project:${projectId}`, {
+        projectId,
+        name,
+        createdAt: Date.now().toString()
+    });
+
+    await redis.set(`harbor:apikey:${hashedKey}`, projectId);
+
+    return {
+        projectId,
+        name,
+        apiKey
+    };
+}
+
+module.exports = {
+    generateApiKey,
+    hashApiKey,
+    createProject
+};
+</file>
+
+<file path="src/services/queue.js">
+const { randomUUID, createHash } = require("crypto");
+const fs = require("fs");
+const path = require("path");
+
+const { redis } = require("../config/redis");
+
+const createJobScript = fs.readFileSync(
+    path.join(__dirname, "scripts/createJob.lua"),
+    "utf8"
+);
+
+const retryDeadJobScript = fs.readFileSync(
+    path.join(__dirname, "scripts/retryDeadJob.lua"),
+    "utf8"
+);
+
+// Create a new job
+async function addJob(
+    projectId,
+    name,
+    data,
+    idempotencyKey = randomUUID()
+) {
+    try {
+        const jobId = randomUUID();
+
+        const requestHash = createHash("sha256")
+            .update(JSON.stringify({ name, data }))
+            .digest("hex");
+
+        const result = await redis.eval(createJobScript, {
+            keys: [
+                `harbor:project:${projectId}:idempotency:${idempotencyKey}`,
+                `harbor:job:${jobId}`,
+                "harbor:queue:waiting"
+            ],
+            arguments: [
+                jobId,
+                name,
+                JSON.stringify(data),
+                Date.now().toString(),
+                idempotencyKey,
+                requestHash,
+                projectId
+            ]
+        });
+
+        if (result === "CONFLICT") {
+            const error = new Error(
+                "Idempotency key reused with different request data"
+            );
+
+            error.statusCode = 409;
+            throw error;
+        }
+
+        return result;
+
+    } catch (error) {
+        console.error("Error adding job:", error);
+        throw error;
+    }
+}
+
+// Retrieve a job belonging to a project
+async function getJob(jobId, projectId) {
+    try {
+        const job = await redis.hGetAll(`harbor:job:${jobId}`);
+
+        if (Object.keys(job).length === 0) {
+            return null;
+        }
+
+        if (job.projectId !== projectId) {
+            return null;
+        }
+
+        return {
+            ...job,
+            data: JSON.parse(job.data),
+            attempts: Number(job.attempts),
+            maxAttempts: Number(job.maxAttempts),
+            createdAt: Number(job.createdAt)
+        };
+
+    } catch (error) {
+        console.error("Error retrieving job:", error);
+        throw error;
+    }
+}
+
+// Retrieve dead jobs belonging to a project
+async function getDeadJobs(projectId) {
+    try {
+        const jobIds = await redis.lRange(
+            "harbor:queue:dead",
+            0,
+            -1
+        );
+
+        const jobs = await Promise.all(
+            jobIds.map(jobId => getJob(jobId, projectId))
+        );
+
+        return jobs.filter(Boolean);
+
+    } catch (error) {
+        console.error("Error retrieving dead jobs:", error);
+        throw error;
+    }
+}
+
+// Retry a dead job belonging to a project
+async function retryDeadJob(jobId, projectId) {
+    try {
+        const result = await redis.eval(retryDeadJobScript, {
+            keys: [
+                "harbor:queue:dead",
+                `harbor:job:${jobId}`,
+                "harbor:queue:waiting",
+                "harbor:queue:delayed",
+                "harbor:queue:processing",
+                "harbor:queue:leases"
+            ],
+            arguments: [jobId, projectId]
+        });
+
+        return result === 1;
+
+    } catch (error) {
+        console.error("Error retrying dead job:", error);
+        throw error;
+    }
+}
+
+module.exports = {
+    addJob,
+    getJob,
+    getDeadJobs,
+    retryDeadJob
+};
+</file>
+
+<file path="src/services/recovery.js">
+const redis = require("../config/redis").redis;
+
+function loadRecoveryScript() {
+    const fs = require("fs");
+    const path = require("path");
+
+    return fs.readFileSync(
+        path.join(__dirname, "scripts", "recoverJob.lua"),
+        "utf8"
+    );
+}
+
+const recoveryScript = loadRecoveryScript();
+async function recoverJobs() {
+    const expiredJobs = await redis.zRangeByScore(
+        "harbor:queue:leases",
+        0,
+        Date.now()
+    );
+
+    for (const jobId of expiredJobs) {
+        await redis.eval(recoveryScript, {
+            keys: [
+                "harbor:queue:leases",
+                "harbor:queue:processing",
+                "harbor:queue:waiting",
+                `harbor:job:${jobId}`
+            ],
+            arguments: [jobId, Date.now().toString()]
+        });
+    }
+}
+
+module.exports = { recoverJobs };
+</file>
+
+<file path="src/services/scheduler.js">
+const redis = require("../config/redis").redis;
+const fs = require("fs");
+const path = require("path");
+
+const { recoverJobs } = require("./recovery");
+
+const promoteJobScript = fs.readFileSync(
+    path.join(__dirname, "scripts/promoteJob.lua"),
+    "utf8"
+);
+
+async function moveDueJobs() {
+    const dueJobs = await redis.zRangeByScore(
+        "harbor:queue:delayed",
+        0,
+        Date.now()
+    );
+
+    for (const jobId of dueJobs) {
+        await redis.eval(promoteJobScript, {
+            keys: [
+                "harbor:queue:delayed",
+                "harbor:queue:waiting",
+                `harbor:job:${jobId}`
+            ],
+            arguments: [
+                jobId,
+                Date.now().toString()
+            ]
+        });
+    }
+}
+
+async function startScheduler() {
+    console.log("Harbor scheduler started");
+
+    while (true) {
+        try {
+            await moveDueJobs();
+           await recoverJobs();
+        } catch (error) {
+            console.error("Scheduler error:", error);
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+}
+
+module.exports = {
+    moveDueJobs,
+    startScheduler
+};
+</file>
+
+<file path="src/workers/index.js">
+require("dotenv").config();
+
+const { connectRedis } = require("../config/redis");
+const { processJob } = require("./worker");
+const { startScheduler } = require("../services/scheduler");
+const { recoverJobs } = require("../services/recovery");
+
+const concurrency = 3;
+const runningJobs = new Set();
+
+function startTrackedJob() {
+    let jobPromise;
+
+    jobPromise = processJob().finally(() => {
+        runningJobs.delete(jobPromise);
+    });
+
+    runningJobs.add(jobPromise);
+    console.log("Running jobs:", runningJobs.size);
+}
+
+async function startWorker() {
+    await connectRedis();
+
+    startScheduler();
+
+    console.log("Harbor worker started");
+
+    while (true) {
+        try {
+          while (runningJobs.size < concurrency) {
+    startTrackedJob();
+}
+
+const processed = await Promise.race(runningJobs);
+
+if (!processed) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+} 
+        } catch (error) {
+            console.error("Worker loop error:", error);
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+    }
+}
+
+startWorker();
+</file>
+
+<file path="src/workers/worker.js">
+const { randomUUID } = require("crypto");
+const redis = require("../config/redis").redis;
+const handlers = require("../handlers");
+
+const fs = require("fs");
+const path = require("path");
+
+const claimJobScript = fs.readFileSync(
+    path.join(__dirname, "../services/scripts/claimJob.lua"),
+    "utf8"
+);
+
+// Renew the lease every 10 seconds
+function startLeaseHeartbeat(jobId, ownershipToken) {
+    const timer = setInterval(async () => {
+        try {
+            await redis.eval(
+                `
+                local currentToken = redis.call(
+                    "HGET",
+                    KEYS[1],
+                    "ownershipToken"
+                )
+
+                if currentToken ~= ARGV[1] then
+                    return 0
+                end
+
+                redis.call(
+                    "ZADD",
+                    KEYS[2],
+                    ARGV[2],
+                    ARGV[3]
+                )
+
+                return 1
+                `,
+                {
+                    keys: [
+                        `harbor:job:${jobId}`,
+                        "harbor:queue:leases"
+                    ],
+                    arguments: [
+                        ownershipToken,
+                        (Date.now() + 30000).toString(),
+                        jobId
+                    ]
+                }
+            );
+        } catch (error) {
+            console.error("Heartbeat error:", error.message);
+        }
+    }, 10000);
+
+    return timer;
+}
+
+async function processJob() {
+    // 1. Atomically claim a job
+    const ownershipToken = randomUUID();
+
+    const jobId = await redis.eval(claimJobScript, {
+        keys: [
+            "harbor:queue:waiting",
+            "harbor:queue:processing",
+            "harbor:queue:leases"
+        ],
+        arguments: [
+            ownershipToken,
+            (Date.now() + 30000).toString()
+        ]
+    });
+
+    if (!jobId) {
+        console.log("No jobs available");
+        return false;
+    }
+
+    console.log(`Claimed job: ${jobId}`);
+
+    const job = await redis.hGetAll(`harbor:job:${jobId}`);
+    let attempts = Number(job.attempts);
+    let heartbeatTimer;
+
+    try {
+        // 2. Validate job data
+        if (Object.keys(job).length === 0) {
+            throw new Error("Job data not found");
+        }
+
+        // 3. Start lease heartbeat
+        heartbeatTimer = startLeaseHeartbeat(jobId, ownershipToken);
+
+        // 4. Verify ownership and increment attempts atomically before any
+        // failure-prone job processing, including handler lookup.
+        const attemptResult = await redis.eval(
+            `
+            local currentToken = redis.call(
+                "HGET",
+                KEYS[1],
+                "ownershipToken"
+            )
+
+            if currentToken ~= ARGV[1] then
+                return 0
+            end
+
+            return redis.call(
+                "HINCRBY",
+                KEYS[1],
+                "attempts",
+                1
+            )
+            `,
+            {
+                keys: [`harbor:job:${jobId}`],
+                arguments: [ownershipToken]
+            }
+        );
+
+        if (attemptResult === 0) {
+            console.log(`Lost ownership of job: ${jobId}`);
+            return false;
+        }
+
+        attempts = attemptResult;
+
+        // 5. Find the appropriate handler
+        const handler = handlers[job.name];
+
+        if (!handler) {
+            throw new Error(`Unknown job type: ${job.name}`);
+        }
+
+        // 6. Execute the handler
+        await handler(JSON.parse(job.data), {
+            jobId,
+            idempotencyKey: job.idempotencyKey
+        });
+
+        // 7. Verify ownership and mark job completed
+        const completionResult = await redis.eval(
+            `
+            local currentToken = redis.call(
+                "HGET",
+                KEYS[1],
+                "ownershipToken"
+            )
+
+            if currentToken ~= ARGV[1] then
+                return 0
+            end
+
+            redis.call(
+                "HSET",
+                KEYS[1],
+                "status", "completed",
+                "completedAt", ARGV[2]
+            )
+
+            return 1
+            `,
+            {
+                keys: [`harbor:job:${jobId}`],
+                arguments: [
+                    ownershipToken,
+                    Date.now().toString()
+                ]
+            }
+        );
+
+        if (completionResult === 0) {
+            console.log(`Lost ownership of job: ${jobId}`);
+        } else {
+            console.log(`Job completed: ${jobId}`);
+        }
+
+    } catch (error) {
+        // 8. Schedule retry or mark permanently failed
+        const delay = 1000 * (2 ** (attempts - 1));
+        const maxAttempts = Number(job.maxAttempts);
+        const retryAt = Date.now() + delay;
+
+        const failureResult = await redis.eval(
+            `
+            local currentToken = redis.call(
+                "HGET",
+                KEYS[1],
+                "ownershipToken"
+            )
+
+            if currentToken ~= ARGV[1] then
+                return 0
+            end
+
+            if tonumber(ARGV[2]) < tonumber(ARGV[3]) then
+                redis.call(
+                    "HSET",
+                    KEYS[1],
+                    "status", "delayed",
+                    "attempts", ARGV[2],
+                    "failedReason", ARGV[5]
+                )
+
+                redis.call(
+                    "ZADD",
+                    KEYS[2],
+                    ARGV[4],
+                    ARGV[6]
+                )
+
+                return 1
+            end
+
+            redis.call(
+                "HSET",
+                KEYS[1],
+                "status", "failed",
+                "attempts", ARGV[2],
+                "failedReason", ARGV[5],
+                "deadAt", ARGV[7]
+            )
+           redis.call("RPUSH", KEYS[3], ARGV[6])
+            return 2
+            `,
+            {
+               keys: [
+    `harbor:job:${jobId}`,
+    "harbor:queue:delayed",
+    "harbor:queue:dead"
+],
+                arguments: [
+                    ownershipToken,
+                    attempts.toString(),
+                    maxAttempts.toString(),
+                    retryAt.toString(),
+                    error.message,
+                    jobId,
+                    Date.now().toString()
+                ]
+            }
+        );
+
+        if (failureResult === 0) {
+            console.log(`Lost ownership of job: ${jobId}`);
+        } else if (failureResult === 1) {
+            console.log(`Job scheduled for retry: ${jobId}`);
+        } else {
+            console.error(`Job permanently failed: ${jobId}`);
+        }
+
+    } finally {
+        // 9. Stop heartbeat
+        clearInterval(heartbeatTimer);
+
+        // 10. Clean up only if we still own the job
+        await redis.eval(
+            `
+            local currentToken = redis.call(
+                "HGET",
+                KEYS[1],
+                "ownershipToken"
+            )
+
+            if currentToken ~= ARGV[1] then
+                return 0
+            end
+
+            redis.call("LREM", KEYS[2], 1, ARGV[2])
+            redis.call("ZREM", KEYS[3], ARGV[2])
+
+            return 1
+            `,
+            {
+                keys: [
+                    `harbor:job:${jobId}`,
+                    "harbor:queue:processing",
+                    "harbor:queue:leases"
+                ],
+                arguments: [ownershipToken, jobId]
+            }
+        );
+    }
+
+    return true;
+}
+
+module.exports = { processJob };
+</file>
+
+<file path="src/app.js">
+const express = require("express");
+
+const app = express();
+
+app.use(express.json());
+
+const jobRoutes = require("./routes/jobRoutes");
+
+const projectRoutes = require("./routes/projectRoutes");
+
+app.use("/jobs", jobRoutes);
+
+app.use("/projects", projectRoutes);
+
+app.get("/health", (req, res) => {
+    res.status(200).json({
+        status: "ok",
+        service: "Harbor"
+    });
+});
+
+module.exports = app;
+</file>
+
+<file path="src/server.js">
+require("dotenv").config();
+
+const app = require("./app");
+const { connectRedis } = require("./config/redis");
+const { startScheduler } = require("./services/scheduler");
+
+const PORT = process.env.PORT || 3000;
+
+async function startServer() {
+    await connectRedis();
+
+    startScheduler();
+
+    app.listen(PORT, () => {
+        console.log(`Harbor running on port ${PORT}`);
+    });
+}
+
+startServer();
+</file>
+
+<file path="src/test.js">
+require("dotenv").config();
+
+const { connectRedis } = require("./config/redis");
+const { addJob } = require("./services/queue");
+
+async function test() {
+    await connectRedis();
+
+    const jobId = await addJob("send-email", {
+        to: "test@example.com",
+        subject: "Harbor test"
+    });
+
+    console.log("Created job:", jobId);
+
+    process.exit(0);
+}
+
+test();
+</file>
+
+<file path="tests/fixtures/crash-handler-preload.js">
+const fs = require("node:fs");
+const handlers = require("../../src/handlers");
+
+handlers["send-email"] = async () => {
+    fs.writeSync(1, "CRASH_TEST_HANDLER_ENTERED\n");
+    process.exit(73);
+};
+</file>
+
+<file path="tests/harbor.integration.test.js">
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const testRedisUrl = process.env.HARBOR_TEST_REDIS_URL;
+if (
+    !testRedisUrl ||
+    process.env.HARBOR_TEST_REDIS_GUARD?.startsWith("harbor-test-redis-") !== true ||
+    process.env.REDIS_URL !== testRedisUrl ||
+    new URL(testRedisUrl).hostname !== "127.0.0.1"
+) {
+    throw new Error("Run integration tests with npm test so they use isolated Redis.");
+}
+
+process.env.REDIS_URL = testRedisUrl;
+
+const app = require("../src/app");
+const { redis } = require("../src/config/redis");
+const { createProject, hashApiKey } = require("../src/services/project");
+const { addJob, getJob, retryDeadJob } = require("../src/services/queue");
+const { processJob } = require("../src/workers/worker");
+const { recoverJobs } = require("../src/services/recovery");
+const { moveDueJobs } = require("../src/services/scheduler");
+
+const queueKeys = [
+    "harbor:queue:waiting",
+    "harbor:queue:processing",
+    "harbor:queue:delayed",
+    "harbor:queue:dead",
+    "harbor:queue:leases"
+];
+
+let server;
+let baseUrl;
+let ownedKeys = new Set(queueKeys);
+const childProcesses = new Set();
+
+function rememberProject(project) {
+    ownedKeys.add(`harbor:project:${project.projectId}`);
+    ownedKeys.add(`harbor:apikey:${hashApiKey(project.apiKey)}`);
+    return project;
+}
+
+function rememberJob(jobId, projectId, idempotencyKey) {
+    ownedKeys.add(`harbor:job:${jobId}`);
+    if (idempotencyKey) {
+        ownedKeys.add(`harbor:project:${projectId}:idempotency:${idempotencyKey}`);
+    }
+}
+
+async function request(method, route, { headers, body } = {}) {
+    const response = await fetch(`${baseUrl}${route}`, {
+        method,
+        headers: {
+            ...(body === undefined ? {} : { "content-type": "application/json" }),
+            ...headers
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+
+    const text = await response.text();
+    let json;
+    try {
+        json = text ? JSON.parse(text) : null;
+    } catch {
+        json = text;
+    }
+
+    return { status: response.status, json };
+}
+
+async function createApiProject(name = "integration project") {
+    const result = await request("POST", "/projects", { body: { name } });
+    expect(result.status).toBe(201);
+    const project = rememberProject(result.json.project);
+    return {
+        project,
+        headers: { authorization: `Bearer ${project.apiKey}` }
+    };
+}
+
+async function createApiJob(project, name, data, idempotencyKey) {
+    const result = await request("POST", "/jobs", {
+        headers: project.headers,
+        body: { name, data, idempotencyKey }
+    });
+
+    if (result.status === 201) {
+        rememberJob(result.json.jobId, project.project.projectId, idempotencyKey);
+    }
+
+    return result;
+}
+
+function startChild(scriptPath, extraEnv = {}, nodeOptions = []) {
+    const child = spawn(process.execPath, [...nodeOptions, scriptPath], {
+        cwd: path.resolve(__dirname, ".."),
+        env: {
+            ...process.env,
+            REDIS_URL: testRedisUrl,
+            ...extraEnv
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
+    });
+
+    child.output = "";
+    child.errors = "";
+    child.stdout.on("data", chunk => { child.output += chunk.toString(); });
+    child.stderr.on("data", chunk => { child.errors += chunk.toString(); });
+    childProcesses.add(child);
+    child.once("exit", () => childProcesses.delete(child));
+    return child;
+}
+
+function waitForExit(child, timeoutMs = 5000) {
+    if (child.stdout.destroyed && child.stderr.destroyed) {
+        return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
+    }
+
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            child.removeListener("close", onClose);
+            reject(new Error(`Child process did not exit in ${timeoutMs} ms. ${child.errors}`));
+        }, timeoutMs);
+
+        function onClose(code, signal) {
+            clearTimeout(timer);
+            resolve({ code, signal });
+        }
+
+        child.once("close", onClose);
+    });
+}
+
+async function stopChild(child) {
+    if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await waitForExit(child, 5000).catch(() => {});
+    }
+    childProcesses.delete(child);
+}
+
+async function waitFor(check, { timeoutMs = 5000, intervalMs = 25, message = "Condition timed out" } = {}) {
+    const end = Date.now() + timeoutMs;
+    let lastError;
+
+    while (Date.now() < end) {
+        try {
+            const value = await check();
+            if (value) return value;
+        } catch (error) {
+            lastError = error;
+        }
+        await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+
+    throw new Error(lastError ? `${message}: ${lastError.message}` : message);
+}
+
+async function cleanupOwnedKeys() {
+    await Promise.all([...childProcesses].map(stopChild));
+    if (ownedKeys.size) {
+        await redis.del([...ownedKeys]);
+    }
+    ownedKeys = new Set(queueKeys);
+}
+
+function script(name) {
+    return fs.readFileSync(path.resolve(__dirname, `../src/services/scripts/${name}`), "utf8");
+}
+
+describe("Harbor end-to-end reliability", () => {
+    beforeAll(async () => {
+        await redis.connect();
+        server = await new Promise(resolve => {
+            const listeningServer = app.listen(0, "127.0.0.1", () => resolve(listeningServer));
+        });
+        baseUrl = `http://127.0.0.1:${server.address().port}`;
+    });
+
+    afterEach(async () => {
+        await cleanupOwnedKeys();
+    });
+
+    afterAll(async () => {
+        if (server) {
+            await new Promise((resolve, reject) => {
+                server.close(error => error ? reject(error) : resolve());
+            });
+        }
+        if (redis.isOpen) await redis.quit();
+    });
+
+    it("creates projects, stores only a hashed API key, and enforces authentication", async () => {
+        const result = await request("POST", "/projects", { body: { name: "auth project" } });
+        expect(result.status).toBe(201);
+
+        const project = rememberProject(result.json.project);
+        expect(project.projectId).toBeTruthy();
+        expect(project.apiKey).toMatch(/^[a-f0-9]{64}$/);
+
+        const storedProject = await redis.hGetAll(`harbor:project:${project.projectId}`);
+        expect(storedProject.name).toBe("auth project");
+        expect(Object.values(storedProject).join(" ")).not.toContain(project.apiKey);
+
+        const hashedLookup = `harbor:apikey:${hashApiKey(project.apiKey)}`;
+        expect(await redis.get(hashedLookup)).toBe(project.projectId);
+        expect(await redis.exists(`harbor:apikey:${project.apiKey}`)).toBe(0);
+
+        expect((await request("GET", "/jobs/missing-job")).status).toBe(401);
+        expect((await request("GET", "/jobs/missing-job", {
+            headers: { authorization: "Bearer invalid-api-key" }
+        })).status).toBe(401);
+    });
+
+    it("validates job requests, retrieves owned jobs, and hides other projects' jobs", async () => {
+        const owner = await createApiProject("owner");
+        const other = await createApiProject("other");
+
+        expect((await createApiJob(owner, 123, { value: 1 }, "bad-name-type")).status).toBe(400);
+        expect((await request("POST", "/jobs", {
+            headers: owner.headers,
+            body: { name: "send-email" }
+        })).status).toBe(400);
+        expect((await request("POST", "/jobs", {
+            headers: owner.headers,
+            body: { name: "   ", data: {} }
+        })).status).toBe(400);
+
+        const created = await createApiJob(owner, "send-email", { to: "owner@example.test" }, "retrieve-job");
+        expect(created.status).toBe(201);
+        expect(created.json.status).toBe("waiting");
+
+        const ownRead = await request("GET", `/jobs/${created.json.jobId}`, { headers: owner.headers });
+        expect(ownRead.status).toBe(200);
+        expect(ownRead.json.job.status).toBe("waiting");
+
+        expect((await request("GET", "/jobs/not-a-real-job", { headers: owner.headers })).status).toBe(404);
+        expect((await request("GET", `/jobs/${created.json.jobId}`, { headers: other.headers })).status).toBe(404);
+    });
+
+    it("makes idempotent submissions atomic and rejects a changed payload", async () => {
+        const project = await createApiProject("idempotency");
+        const key = "same-request-key";
+        const payload = { to: "same@example.test", subject: "same" };
+
+        const initialQueueLength = await redis.lLen("harbor:queue:waiting");
+        const first = await createApiJob(project, "send-email", payload, key);
+        const second = await createApiJob(project, "send-email", payload, key);
+        expect(first.status).toBe(201);
+        expect(second.status).toBe(201);
+        expect(second.json.jobId).toBe(first.json.jobId);
+        expect(await redis.lLen("harbor:queue:waiting")).toBe(initialQueueLength + 1);
+
+        const conflict = await createApiJob(project, "send-email", { ...payload, subject: "changed" }, key);
+        expect(conflict.status).toBe(409);
+        expect(await redis.lLen("harbor:queue:waiting")).toBe(initialQueueLength + 1);
+    });
+
+    it("executes a registered handler once and cleans processing and lease state", async () => {
+        const project = await createApiProject("worker success");
+        const created = await createApiJob(project, "send-email", {
+            to: "worker@example.test",
+            subject: "integration"
+        }, "worker-success");
+
+        expect(await processJob()).toBe(true);
+        const job = await getJob(created.json.jobId, project.project.projectId);
+        expect(job.status).toBe("completed");
+        expect(job.attempts).toBe(1);
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(job.jobId);
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(job.jobId);
+        expect(await redis.lRange("harbor:queue:dead", 0, -1)).not.toContain(job.jobId);
+        expect(await redis.zScore("harbor:queue:delayed", job.jobId)).toBeNull();
+        expect(await redis.zScore("harbor:queue:leases", job.jobId)).toBeNull();
+    }, 12000);
+
+    it("routes unknown handlers through retry state and rejects duplicate claims", async () => {
+        const project = await createApiProject("unknown handler");
+        const created = await createApiJob(project, "unregistered-handler", {}, "unknown-handler");
+
+        expect(await processJob()).toBe(true);
+        const job = await getJob(created.json.jobId, project.project.projectId);
+        expect(job.status).toBe("delayed");
+        expect(job.attempts).toBe(1);
+        expect(job.failedReason).toContain("Unknown job type");
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(job.jobId);
+        expect(await redis.zScore("harbor:queue:leases", job.jobId)).toBeNull();
+
+        const duplicate = await createApiJob(project, "send-email", { to: "dedupe@example.test" }, "duplicate-claim");
+        const jobId = duplicate.json.jobId;
+        await redis.rPush("harbor:queue:waiting", "missing-job-hash");
+        await redis.rPush("harbor:queue:waiting", jobId);
+
+        const firstClaim = await redis.eval(script("claimJob.lua"), {
+            keys: ["harbor:queue:waiting", "harbor:queue:processing", "harbor:queue:leases"],
+            arguments: ["test-owner-one", String(Date.now() + 30000)]
+        });
+        const duplicateClaim = await redis.eval(script("claimJob.lua"), {
+            keys: ["harbor:queue:waiting", "harbor:queue:processing", "harbor:queue:leases"],
+            arguments: ["test-owner-two", String(Date.now() + 30000)]
+        });
+
+        expect(firstClaim).toBe(jobId);
+        expect(duplicateClaim).toBeNull();
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).toEqual([jobId]);
+        expect(await redis.hGet(`harbor:job:${jobId}`, "ownershipToken")).toBe("test-owner-one");
+    }, 45000);
+
+    it("promotes only delayed jobs and cleans duplicate recovery entries", async () => {
+        const project = await createApiProject("queue consistency");
+        const promoted = await createApiJob(project, "send-email", { to: "due@example.test" }, "promote-status");
+        const promotedId = promoted.json.jobId;
+        await redis.lRem("harbor:queue:waiting", 0, promotedId);
+        await redis.hSet(`harbor:job:${promotedId}`, "status", "completed");
+        await redis.zAdd("harbor:queue:delayed", { score: Date.now() - 1, value: promotedId });
+
+        await moveDueJobs();
+        expect(await redis.zScore("harbor:queue:delayed", promotedId)).toBeNull();
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(promotedId);
+        expect(await redis.hGet(`harbor:job:${promotedId}`, "status")).toBe("completed");
+
+        const due = await createApiJob(project, "send-email", { to: "duplicate-due@example.test" }, "promote-deduplicate");
+        const dueId = due.json.jobId;
+        await redis.lRem("harbor:queue:waiting", 0, dueId);
+        await redis.hSet(`harbor:job:${dueId}`, "status", "delayed");
+        await redis.zAdd("harbor:queue:delayed", { score: Date.now() - 1, value: dueId });
+        await redis.rPush("harbor:queue:waiting", dueId);
+        await moveDueJobs();
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).toEqual([dueId]);
+        expect(await redis.hGet(`harbor:job:${dueId}`, "status")).toBe("waiting");
+        await redis.lRem("harbor:queue:waiting", 0, dueId);
+
+        const recovered = await createApiJob(project, "send-email", { to: "recover@example.test" }, "recover-duplicates");
+        const recoveredId = recovered.json.jobId;
+        const recoveryToken = "expired-test-owner";
+        await redis.lRem("harbor:queue:waiting", 0, recoveredId);
+        await redis.hSet(`harbor:job:${recoveredId}`, {
+            status: "processing",
+            ownershipToken: recoveryToken
+        });
+        await redis.rPush("harbor:queue:processing", recoveredId, recoveredId);
+        await redis.rPush("harbor:queue:waiting", recoveredId);
+        await redis.zAdd("harbor:queue:leases", { score: Date.now() - 1, value: recoveredId });
+
+        await recoverJobs();
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(recoveredId);
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).toEqual([recoveredId]);
+        expect(await redis.zScore("harbor:queue:leases", recoveredId)).toBeNull();
+        expect(await redis.hGet(`harbor:job:${recoveredId}`, "status")).toBe("waiting");
+        expect(await redis.hGet(`harbor:job:${recoveredId}`, "ownershipToken")).toBeNull();
+
+        const staleTerminal = await createApiJob(project, "send-email", { to: "terminal@example.test" }, "terminal-lease");
+        const staleTerminalId = staleTerminal.json.jobId;
+        await redis.lRem("harbor:queue:waiting", 0, staleTerminalId);
+        await redis.hSet(`harbor:job:${staleTerminalId}`, "status", "completed");
+        await redis.rPush("harbor:queue:processing", staleTerminalId, staleTerminalId);
+        await redis.zAdd("harbor:queue:leases", { score: Date.now() - 1, value: staleTerminalId });
+        await recoverJobs();
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(staleTerminalId);
+        expect(await redis.zScore("harbor:queue:leases", staleTerminalId)).toBeNull();
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(staleTerminalId);
+    });
+
+    it("uses exponential backoff, dead-letters after max attempts, and retries only for the owner", async () => {
+        const owner = await createApiProject("dead job owner");
+        const other = await createApiProject("different project");
+        const created = await createApiJob(owner, "fail-test", {}, "dead-job");
+        const jobId = created.json.jobId;
+
+        await processJob();
+        let job = await getJob(jobId, owner.project.projectId);
+        expect(job.status).toBe("delayed");
+        expect(job.attempts).toBe(1);
+        const firstRetryAt = Number(await redis.zScore("harbor:queue:delayed", jobId));
+        expect(firstRetryAt - Date.now()).toBeGreaterThan(850);
+        expect(firstRetryAt - Date.now()).toBeLessThanOrEqual(1000);
+
+        await waitFor(() => Date.now() > firstRetryAt, { timeoutMs: 2500, message: "First retry time did not arrive" });
+        await moveDueJobs();
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).toContain(jobId);
+        await processJob();
+
+        job = await getJob(jobId, owner.project.projectId);
+        expect(job.status).toBe("delayed");
+        expect(job.attempts).toBe(2);
+        const secondRetryAt = Number(await redis.zScore("harbor:queue:delayed", jobId));
+        expect(secondRetryAt - Date.now()).toBeGreaterThan(1800);
+        expect(secondRetryAt - Date.now()).toBeLessThanOrEqual(2000);
+
+        await waitFor(() => Date.now() > secondRetryAt, { timeoutMs: 3500, message: "Second retry time did not arrive" });
+        await moveDueJobs();
+        await processJob();
+
+        job = await getJob(jobId, owner.project.projectId);
+        expect(job.status).toBe("failed");
+        expect(job.attempts).toBe(3);
+        expect(await redis.lRange("harbor:queue:dead", 0, -1)).toContain(jobId);
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(jobId);
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(jobId);
+        expect(await redis.zScore("harbor:queue:delayed", jobId)).toBeNull();
+        expect(await redis.zScore("harbor:queue:leases", jobId)).toBeNull();
+
+        const ownerDeadJobs = await request("GET", "/jobs/dead", { headers: owner.headers });
+        expect(ownerDeadJobs.status).toBe(200);
+        expect(ownerDeadJobs.json.count).toBe(1);
+        const otherDeadJobs = await request("GET", "/jobs/dead", { headers: other.headers });
+        expect(otherDeadJobs.json.count).toBe(0);
+
+        await redis.rPush("harbor:queue:dead", jobId);
+        expect((await request("POST", `/jobs/${jobId}/retry`, { headers: other.headers })).status).toBe(404);
+        const retried = await request("POST", `/jobs/${jobId}/retry`, { headers: owner.headers });
+        expect(retried.status).toBe(200);
+        expect(await redis.lRange("harbor:queue:dead", 0, -1)).toEqual([]);
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).toEqual([jobId]);
+
+        job = await getJob(jobId, owner.project.projectId);
+        expect(job.status).toBe("waiting");
+        expect(job.attempts).toBe(0);
+        expect(job.failedReason).toBeUndefined();
+    });
+
+    it("does not let a stale worker finish or clean up a reclaimed job", async () => {
+        const project = await createApiProject("stale worker");
+        const created = await createApiJob(project, "send-email", { to: "stale@example.test" }, "stale-worker");
+        const jobId = created.json.jobId;
+        const handlers = require("../src/handlers");
+        const originalHandler = handlers["send-email"];
+        let invocation = 0;
+        let failFirst;
+
+        handlers["send-email"] = async () => {
+            invocation += 1;
+            if (invocation === 1) {
+                await new Promise((resolve, reject) => {
+                    failFirst = () => reject(new Error("stale worker failed after losing its lease"));
+                });
+            }
+        };
+
+        let stalePromise;
+        try {
+            stalePromise = processJob();
+            await waitFor(() => typeof failFirst === "function", {
+                message: "First worker did not begin the handler"
+            });
+            expect(await redis.hGet(`harbor:job:${jobId}`, "attempts")).toBe("1");
+            const staleToken = await redis.hGet(`harbor:job:${jobId}`, "ownershipToken");
+            await redis.zAdd("harbor:queue:leases", { score: Date.now() - 1, value: jobId });
+            await recoverJobs();
+            expect(await redis.hGet(`harbor:job:${jobId}`, "status")).toBe("waiting");
+
+            expect(await processJob()).toBe(true);
+            const completedAt = await redis.hGet(`harbor:job:${jobId}`, "completedAt");
+            const currentToken = await redis.hGet(`harbor:job:${jobId}`, "ownershipToken");
+            expect(currentToken).not.toBe(staleToken);
+            expect(await redis.hGet(`harbor:job:${jobId}`, "status")).toBe("completed");
+
+            const failStaleWorker = failFirst;
+            failFirst = null;
+            failStaleWorker();
+            expect(await stalePromise).toBe(true);
+            expect(await redis.hGet(`harbor:job:${jobId}`, "status")).toBe("completed");
+            expect(await redis.hGet(`harbor:job:${jobId}`, "completedAt")).toBe(completedAt);
+            expect(await redis.hGet(`harbor:job:${jobId}`, "ownershipToken")).toBe(currentToken);
+            expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(jobId);
+            expect(await redis.zScore("harbor:queue:leases", jobId)).toBeNull();
+        } finally {
+            if (failFirst) failFirst();
+            if (stalePromise) await stalePromise.catch(() => {});
+            handlers["send-email"] = originalHandler;
+        }
+    });
+
+    it("recovers after a real child worker process crash and completes on a new worker", async () => {
+        const project = await createApiProject("crash recovery");
+        const created = await createApiJob(project, "send-email", {
+            to: "crash@example.test",
+            subject: "crash recovery"
+        }, "crash-recovery");
+        const jobId = created.json.jobId;
+
+        const workerPath = path.resolve(__dirname, "../src/workers/index.js");
+        const preloadPath = path.resolve(__dirname, "fixtures/crash-handler-preload.js");
+        const crashingWorker = startChild(workerPath, {}, ["--require", preloadPath]);
+        const exit = await waitForExit(crashingWorker, 10000);
+        expect(exit.code).toBe(73);
+        expect(crashingWorker.output).toContain("CRASH_TEST_HANDLER_ENTERED");
+
+        const processing = await redis.lRange("harbor:queue:processing", 0, -1);
+        expect(processing).toContain(jobId);
+        expect(await redis.hGet(`harbor:job:${jobId}`, "status")).toBe("processing");
+        expect(await redis.hGet(`harbor:job:${jobId}`, "attempts")).toBe("1");
+
+        const leaseExpiry = Number(await redis.zScore("harbor:queue:leases", jobId));
+        expect(leaseExpiry).toBeGreaterThan(Date.now());
+        await waitFor(() => Date.now() > leaseExpiry + 50, {
+            timeoutMs: 35000,
+            intervalMs: 100,
+            message: "The crashed worker lease did not expire"
+        });
+
+        const replacementWorker = startChild(path.resolve(__dirname, "../src/workers/index.js"));
+        try {
+            await waitFor(async () => (await redis.hGet(`harbor:job:${jobId}`, "status")) === "completed", {
+                timeoutMs: 12000,
+                intervalMs: 50,
+                message: `Replacement worker did not complete the job. ${replacementWorker.errors}`
+            });
+        } finally {
+            await stopChild(replacementWorker);
+        }
+
+        const job = await getJob(jobId, project.project.projectId);
+        expect(job.status).toBe("completed");
+        expect(job.attempts).toBe(2);
+        expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(jobId);
+        expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(jobId);
+        expect(await redis.lRange("harbor:queue:dead", 0, -1)).not.toContain(jobId);
+        expect(await redis.zScore("harbor:queue:delayed", jobId)).toBeNull();
+        expect(await redis.zScore("harbor:queue:leases", jobId)).toBeNull();
+    });
+});
+</file>
+
+<file path=".gitignore">
+.env
+</file>
+
+<file path="docker-compose.yml">
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: harbor-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - harbor_redis_data:/data
+    command: redis-server --appendonly yes
+
+volumes:
+  harbor_redis_data:
+</file>
+
+<file path="package.json">
+{
+  "name": "harbor",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "test": "node scripts/run-tests.js",
+    "worker": "node src/workers/index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "randomuuid": "^1.0.1",
+    "redis": "^6.3.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14",
+    "vitest": "^5.1.0"
+  }
+}
+</file>
+
+</files>

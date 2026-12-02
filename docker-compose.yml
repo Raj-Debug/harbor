@@ -1,0 +1,12 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: harbor-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - harbor_redis_data:/data
+    command: redis-server --appendonly yes
+
+volumes:
+  harbor_redis_data:
