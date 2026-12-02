@@ -2,16 +2,12 @@
 const express = require("express");
 const router = express.Router();
 
-const apiKeyAuth = require("../middleware/apiKeyAuth");
-
 const {
     addJob,
     getJob,
     getDeadJobs,
     retryDeadJob
 } = require("../services/queue");
-
-router.use(apiKeyAuth);
 
 // Submit a new job
 router.post("/", async (req, res) => {
@@ -25,7 +21,6 @@ router.post("/", async (req, res) => {
         }
 
         const jobId = await addJob(
-            req.projectId,
             name,
             data,
             idempotencyKey
@@ -51,10 +46,10 @@ router.post("/", async (req, res) => {
     }
 });
 
-// Get this project's dead jobs
+// Get dead jobs
 router.get("/dead", async (req, res) => {
     try {
-        const jobs = await getDeadJobs(req.projectId);
+        const jobs = await getDeadJobs();
 
         res.status(200).json({
             count: jobs.length,
@@ -73,10 +68,7 @@ router.get("/dead", async (req, res) => {
 // Get a specific job
 router.get("/:jobId", async (req, res) => {
     try {
-        const job = await getJob(
-            req.params.jobId,
-            req.projectId
-        );
+        const job = await getJob(req.params.jobId);
 
         if (!job) {
             return res.status(404).json({
@@ -98,10 +90,7 @@ router.get("/:jobId", async (req, res) => {
 // Retry a dead job
 router.post("/:jobId/retry", async (req, res) => {
     try {
-        const success = await retryDeadJob(
-            req.params.jobId,
-            req.projectId
-        );
+        const success = await retryDeadJob(req.params.jobId);
 
         if (!success) {
             return res.status(404).json({

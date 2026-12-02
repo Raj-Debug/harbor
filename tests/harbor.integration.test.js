@@ -17,7 +17,6 @@ process.env.REDIS_URL = testRedisUrl;
 
 const app = require("../src/app");
 const { redis } = require("../src/config/redis");
-const { createProject, hashApiKey } = require("../src/services/project");
 const { addJob, getJob, retryDeadJob } = require("../src/services/queue");
 const { processJob } = require("../src/workers/worker");
 const { recoverJobs } = require("../src/services/recovery");
@@ -36,16 +35,10 @@ let baseUrl;
 let ownedKeys = new Set(queueKeys);
 const childProcesses = new Set();
 
-function rememberProject(project) {
-    ownedKeys.add(`harbor:project:${project.projectId}`);
-    ownedKeys.add(`harbor:apikey:${hashApiKey(project.apiKey)}`);
-    return project;
-}
-
-function rememberJob(jobId, projectId, idempotencyKey) {
+function rememberJob(jobId, idempotencyKey) {
     ownedKeys.add(`harbor:job:${jobId}`);
     if (idempotencyKey) {
-        ownedKeys.add(`harbor:project:${projectId}:idempotency:${idempotencyKey}`);
+        ownedKeys.add(`harbor:idempotency:${idempotencyKey}`);
     }
 }
 
@@ -70,24 +63,13 @@ async function request(method, route, { headers, body } = {}) {
     return { status: response.status, json };
 }
 
-async function createApiProject(name = "integration project") {
-    const result = await request("POST", "/projects", { body: { name } });
-    expect(result.status).toBe(201);
-    const project = rememberProject(result.json.project);
-    return {
-        project,
-        headers: { authorization: `Bearer ${project.apiKey}` }
-    };
-}
-
-async function createApiJob(project, name, data, idempotencyKey) {
+async function createApiJob(name, data, idempotencyKey) {
     const result = await request("POST", "/jobs", {
-        headers: project.headers,
         body: { name, data, idempotencyKey }
     });
 
     if (result.status === 201) {
-        rememberJob(result.json.jobId, project.project.projectId, idempotencyKey);
+        rememberJob(result.json.jobId, idempotencyKey);
     }
 
     return result;
@@ -193,81 +175,51 @@ describe("Harbor end-to-end reliability", () => {
         if (redis.isOpen) await redis.quit();
     });
 
-    it("creates projects, stores only a hashed API key, and enforces authentication", async () => {
-        const result = await request("POST", "/projects", { body: { name: "auth project" } });
-        expect(result.status).toBe(201);
-
-        const project = rememberProject(result.json.project);
-        expect(project.projectId).toBeTruthy();
-        expect(project.apiKey).toMatch(/^[a-f0-9]{64}$/);
-
-        const storedProject = await redis.hGetAll(`harbor:project:${project.projectId}`);
-        expect(storedProject.name).toBe("auth project");
-        expect(Object.values(storedProject).join(" ")).not.toContain(project.apiKey);
-
-        const hashedLookup = `harbor:apikey:${hashApiKey(project.apiKey)}`;
-        expect(await redis.get(hashedLookup)).toBe(project.projectId);
-        expect(await redis.exists(`harbor:apikey:${project.apiKey}`)).toBe(0);
-
-        expect((await request("GET", "/jobs/missing-job")).status).toBe(401);
-        expect((await request("GET", "/jobs/missing-job", {
-            headers: { authorization: "Bearer invalid-api-key" }
-        })).status).toBe(401);
-    });
-
-    it("validates job requests, retrieves owned jobs, and hides other projects' jobs", async () => {
-        const owner = await createApiProject("owner");
-        const other = await createApiProject("other");
-
-        expect((await createApiJob(owner, 123, { value: 1 }, "bad-name-type")).status).toBe(400);
+    it("validates job requests and retrieves jobs", async () => {
+        expect((await createApiJob(123, { value: 1 }, "bad-name-type")).status).toBe(400);
         expect((await request("POST", "/jobs", {
-            headers: owner.headers,
             body: { name: "send-email" }
         })).status).toBe(400);
         expect((await request("POST", "/jobs", {
-            headers: owner.headers,
             body: { name: "   ", data: {} }
         })).status).toBe(400);
 
-        const created = await createApiJob(owner, "send-email", { to: "owner@example.test" }, "retrieve-job");
+        const created = await createApiJob("send-email", { to: "owner@example.test" }, "retrieve-job");
         expect(created.status).toBe(201);
         expect(created.json.status).toBe("waiting");
 
-        const ownRead = await request("GET", `/jobs/${created.json.jobId}`, { headers: owner.headers });
-        expect(ownRead.status).toBe(200);
-        expect(ownRead.json.job.status).toBe("waiting");
+        const read = await request("GET", `/jobs/${created.json.jobId}`);
+        expect(read.status).toBe(200);
+        expect(read.json.job.status).toBe("waiting");
 
-        expect((await request("GET", "/jobs/not-a-real-job", { headers: owner.headers })).status).toBe(404);
-        expect((await request("GET", `/jobs/${created.json.jobId}`, { headers: other.headers })).status).toBe(404);
+        expect((await request("GET", "/jobs/not-a-real-job")).status).toBe(404);
     });
 
     it("makes idempotent submissions atomic and rejects a changed payload", async () => {
-        const project = await createApiProject("idempotency");
         const key = "same-request-key";
         const payload = { to: "same@example.test", subject: "same" };
 
         const initialQueueLength = await redis.lLen("harbor:queue:waiting");
-        const first = await createApiJob(project, "send-email", payload, key);
-        const second = await createApiJob(project, "send-email", payload, key);
+        const first = await createApiJob("send-email", payload, key);
+        const second = await createApiJob("send-email", payload, key);
         expect(first.status).toBe(201);
         expect(second.status).toBe(201);
         expect(second.json.jobId).toBe(first.json.jobId);
         expect(await redis.lLen("harbor:queue:waiting")).toBe(initialQueueLength + 1);
 
-        const conflict = await createApiJob(project, "send-email", { ...payload, subject: "changed" }, key);
+        const conflict = await createApiJob("send-email", { ...payload, subject: "changed" }, key);
         expect(conflict.status).toBe(409);
         expect(await redis.lLen("harbor:queue:waiting")).toBe(initialQueueLength + 1);
     });
 
     it("executes a registered handler once and cleans processing and lease state", async () => {
-        const project = await createApiProject("worker success");
-        const created = await createApiJob(project, "send-email", {
+        const created = await createApiJob("send-email", {
             to: "worker@example.test",
             subject: "integration"
         }, "worker-success");
 
         expect(await processJob()).toBe(true);
-        const job = await getJob(created.json.jobId, project.project.projectId);
+        const job = await getJob(created.json.jobId);
         expect(job.status).toBe("completed");
         expect(job.attempts).toBe(1);
         expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(job.jobId);
@@ -278,18 +230,17 @@ describe("Harbor end-to-end reliability", () => {
     }, 12000);
 
     it("routes unknown handlers through retry state and rejects duplicate claims", async () => {
-        const project = await createApiProject("unknown handler");
-        const created = await createApiJob(project, "unregistered-handler", {}, "unknown-handler");
+        const created = await createApiJob("unregistered-handler", {}, "unknown-handler");
 
         expect(await processJob()).toBe(true);
-        const job = await getJob(created.json.jobId, project.project.projectId);
+        const job = await getJob(created.json.jobId);
         expect(job.status).toBe("delayed");
         expect(job.attempts).toBe(1);
         expect(job.failedReason).toContain("Unknown job type");
         expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(job.jobId);
         expect(await redis.zScore("harbor:queue:leases", job.jobId)).toBeNull();
 
-        const duplicate = await createApiJob(project, "send-email", { to: "dedupe@example.test" }, "duplicate-claim");
+        const duplicate = await createApiJob("send-email", { to: "dedupe@example.test" }, "duplicate-claim");
         const jobId = duplicate.json.jobId;
         await redis.rPush("harbor:queue:waiting", "missing-job-hash");
         await redis.rPush("harbor:queue:waiting", jobId);
@@ -310,8 +261,7 @@ describe("Harbor end-to-end reliability", () => {
     }, 45000);
 
     it("promotes only delayed jobs and cleans duplicate recovery entries", async () => {
-        const project = await createApiProject("queue consistency");
-        const promoted = await createApiJob(project, "send-email", { to: "due@example.test" }, "promote-status");
+        const promoted = await createApiJob("send-email", { to: "due@example.test" }, "promote-status");
         const promotedId = promoted.json.jobId;
         await redis.lRem("harbor:queue:waiting", 0, promotedId);
         await redis.hSet(`harbor:job:${promotedId}`, "status", "completed");
@@ -322,7 +272,7 @@ describe("Harbor end-to-end reliability", () => {
         expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(promotedId);
         expect(await redis.hGet(`harbor:job:${promotedId}`, "status")).toBe("completed");
 
-        const due = await createApiJob(project, "send-email", { to: "duplicate-due@example.test" }, "promote-deduplicate");
+        const due = await createApiJob("send-email", { to: "duplicate-due@example.test" }, "promote-deduplicate");
         const dueId = due.json.jobId;
         await redis.lRem("harbor:queue:waiting", 0, dueId);
         await redis.hSet(`harbor:job:${dueId}`, "status", "delayed");
@@ -333,7 +283,7 @@ describe("Harbor end-to-end reliability", () => {
         expect(await redis.hGet(`harbor:job:${dueId}`, "status")).toBe("waiting");
         await redis.lRem("harbor:queue:waiting", 0, dueId);
 
-        const recovered = await createApiJob(project, "send-email", { to: "recover@example.test" }, "recover-duplicates");
+        const recovered = await createApiJob("send-email", { to: "recover@example.test" }, "recover-duplicates");
         const recoveredId = recovered.json.jobId;
         const recoveryToken = "expired-test-owner";
         await redis.lRem("harbor:queue:waiting", 0, recoveredId);
@@ -352,7 +302,7 @@ describe("Harbor end-to-end reliability", () => {
         expect(await redis.hGet(`harbor:job:${recoveredId}`, "status")).toBe("waiting");
         expect(await redis.hGet(`harbor:job:${recoveredId}`, "ownershipToken")).toBeNull();
 
-        const staleTerminal = await createApiJob(project, "send-email", { to: "terminal@example.test" }, "terminal-lease");
+        const staleTerminal = await createApiJob("send-email", { to: "terminal@example.test" }, "terminal-lease");
         const staleTerminalId = staleTerminal.json.jobId;
         await redis.lRem("harbor:queue:waiting", 0, staleTerminalId);
         await redis.hSet(`harbor:job:${staleTerminalId}`, "status", "completed");
@@ -364,14 +314,12 @@ describe("Harbor end-to-end reliability", () => {
         expect(await redis.lRange("harbor:queue:waiting", 0, -1)).not.toContain(staleTerminalId);
     });
 
-    it("uses exponential backoff, dead-letters after max attempts, and retries only for the owner", async () => {
-        const owner = await createApiProject("dead job owner");
-        const other = await createApiProject("different project");
-        const created = await createApiJob(owner, "fail-test", {}, "dead-job");
+    it("uses exponential backoff, dead-letters after max attempts, and retries dead jobs", async () => {
+        const created = await createApiJob("fail-test", {}, "dead-job");
         const jobId = created.json.jobId;
 
         await processJob();
-        let job = await getJob(jobId, owner.project.projectId);
+        let job = await getJob(jobId);
         expect(job.status).toBe("delayed");
         expect(job.attempts).toBe(1);
         const firstRetryAt = Number(await redis.zScore("harbor:queue:delayed", jobId));
@@ -383,7 +331,7 @@ describe("Harbor end-to-end reliability", () => {
         expect(await redis.lRange("harbor:queue:waiting", 0, -1)).toContain(jobId);
         await processJob();
 
-        job = await getJob(jobId, owner.project.projectId);
+        job = await getJob(jobId);
         expect(job.status).toBe("delayed");
         expect(job.attempts).toBe(2);
         const secondRetryAt = Number(await redis.zScore("harbor:queue:delayed", jobId));
@@ -394,7 +342,7 @@ describe("Harbor end-to-end reliability", () => {
         await moveDueJobs();
         await processJob();
 
-        job = await getJob(jobId, owner.project.projectId);
+        job = await getJob(jobId);
         expect(job.status).toBe("failed");
         expect(job.attempts).toBe(3);
         expect(await redis.lRange("harbor:queue:dead", 0, -1)).toContain(jobId);
@@ -403,28 +351,24 @@ describe("Harbor end-to-end reliability", () => {
         expect(await redis.zScore("harbor:queue:delayed", jobId)).toBeNull();
         expect(await redis.zScore("harbor:queue:leases", jobId)).toBeNull();
 
-        const ownerDeadJobs = await request("GET", "/jobs/dead", { headers: owner.headers });
-        expect(ownerDeadJobs.status).toBe(200);
-        expect(ownerDeadJobs.json.count).toBe(1);
-        const otherDeadJobs = await request("GET", "/jobs/dead", { headers: other.headers });
-        expect(otherDeadJobs.json.count).toBe(0);
+        const deadJobs = await request("GET", "/jobs/dead");
+        expect(deadJobs.status).toBe(200);
+        expect(deadJobs.json.count).toBe(1);
 
         await redis.rPush("harbor:queue:dead", jobId);
-        expect((await request("POST", `/jobs/${jobId}/retry`, { headers: other.headers })).status).toBe(404);
-        const retried = await request("POST", `/jobs/${jobId}/retry`, { headers: owner.headers });
+        const retried = await request("POST", `/jobs/${jobId}/retry`);
         expect(retried.status).toBe(200);
         expect(await redis.lRange("harbor:queue:dead", 0, -1)).toEqual([]);
         expect(await redis.lRange("harbor:queue:waiting", 0, -1)).toEqual([jobId]);
 
-        job = await getJob(jobId, owner.project.projectId);
+        job = await getJob(jobId);
         expect(job.status).toBe("waiting");
         expect(job.attempts).toBe(0);
         expect(job.failedReason).toBeUndefined();
     });
 
     it("does not let a stale worker finish or clean up a reclaimed job", async () => {
-        const project = await createApiProject("stale worker");
-        const created = await createApiJob(project, "send-email", { to: "stale@example.test" }, "stale-worker");
+        const created = await createApiJob("send-email", { to: "stale@example.test" }, "stale-worker");
         const jobId = created.json.jobId;
         const handlers = require("../src/handlers");
         const originalHandler = handlers["send-email"];
@@ -475,8 +419,7 @@ describe("Harbor end-to-end reliability", () => {
     });
 
     it("recovers after a real child worker process crash and completes on a new worker", async () => {
-        const project = await createApiProject("crash recovery");
-        const created = await createApiJob(project, "send-email", {
+        const created = await createApiJob("send-email", {
             to: "crash@example.test",
             subject: "crash recovery"
         }, "crash-recovery");
@@ -513,7 +456,7 @@ describe("Harbor end-to-end reliability", () => {
             await stopChild(replacementWorker);
         }
 
-        const job = await getJob(jobId, project.project.projectId);
+        const job = await getJob(jobId);
         expect(job.status).toBe("completed");
         expect(job.attempts).toBe(2);
         expect(await redis.lRange("harbor:queue:processing", 0, -1)).not.toContain(jobId);

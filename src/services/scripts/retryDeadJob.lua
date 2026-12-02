@@ -1,22 +1,10 @@
 
 local jobId = ARGV[1]
-local projectId = ARGV[2]
 
 -- Check whether the job is in the dead queue
 local isDead = redis.call("LPOS", KEYS[1], jobId)
 
 if not isDead then
-    return 0
-end
-
--- Check job ownership
-local jobProjectId = redis.call(
-    "HGET",
-    KEYS[2],
-    "projectId"
-)
-
-if jobProjectId ~= projectId then
     return 0
 end
 

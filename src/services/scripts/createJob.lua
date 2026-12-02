@@ -25,8 +25,7 @@ redis.call("HSET", KEYS[2],
     "data", ARGV[3],
     "status", "waiting",
     "idempotencyKey", ARGV[5],
-    "requestHash", ARGV[6],
-    "projectId", ARGV[7]
+    "requestHash", ARGV[6]
 )
 
 redis.call("SET", KEYS[1], jobId)

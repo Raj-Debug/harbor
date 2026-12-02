@@ -17,7 +17,6 @@ const retryDeadJobScript = fs.readFileSync(
 
 // Create a new job
 async function addJob(
-    projectId,
     name,
     data,
     idempotencyKey = randomUUID()
@@ -31,7 +30,7 @@ async function addJob(
 
         const result = await redis.eval(createJobScript, {
             keys: [
-                `harbor:project:${projectId}:idempotency:${idempotencyKey}`,
+                `harbor:idempotency:${idempotencyKey}`,
                 `harbor:job:${jobId}`,
                 "harbor:queue:waiting"
             ],
@@ -41,8 +40,7 @@ async function addJob(
                 JSON.stringify(data),
                 Date.now().toString(),
                 idempotencyKey,
-                requestHash,
-                projectId
+                requestHash
             ]
         });
 
@@ -63,16 +61,12 @@ async function addJob(
     }
 }
 
-// Retrieve a job belonging to a project
-async function getJob(jobId, projectId) {
+// Retrieve a job
+async function getJob(jobId) {
     try {
         const job = await redis.hGetAll(`harbor:job:${jobId}`);
 
         if (Object.keys(job).length === 0) {
-            return null;
-        }
-
-        if (job.projectId !== projectId) {
             return null;
         }
 
@@ -90,8 +84,8 @@ async function getJob(jobId, projectId) {
     }
 }
 
-// Retrieve dead jobs belonging to a project
-async function getDeadJobs(projectId) {
+// Retrieve dead jobs
+async function getDeadJobs() {
     try {
         const jobIds = await redis.lRange(
             "harbor:queue:dead",
@@ -100,7 +94,7 @@ async function getDeadJobs(projectId) {
         );
 
         const jobs = await Promise.all(
-            jobIds.map(jobId => getJob(jobId, projectId))
+            jobIds.map(jobId => getJob(jobId))
         );
 
         return jobs.filter(Boolean);
@@ -111,8 +105,8 @@ async function getDeadJobs(projectId) {
     }
 }
 
-// Retry a dead job belonging to a project
-async function retryDeadJob(jobId, projectId) {
+// Retry a dead job
+async function retryDeadJob(jobId) {
     try {
         const result = await redis.eval(retryDeadJobScript, {
             keys: [
@@ -123,7 +117,7 @@ async function retryDeadJob(jobId, projectId) {
                 "harbor:queue:processing",
                 "harbor:queue:leases"
             ],
-            arguments: [jobId, projectId]
+            arguments: [jobId]
         });
 
         return result === 1;
