@@ -1,1 +1,2 @@
 - Prefers the assistant to handle mundane and repetitive backend tasks while they focus on learning backend development. Confidence: 0.94
+- Wants fixes kept strictly in scope: "Do not modify unrelated files" — no drive-by edits beyond what the task requires. Confidence: 0.6

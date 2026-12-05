@@ -15,7 +15,7 @@ local status = redis.call(
     "status"
 )
 
-if status ~= "failed" then
+if status ~= "dead" then
     return 0
 end
 

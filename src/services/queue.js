@@ -53,7 +53,12 @@ async function addJob(
             throw error;
         }
 
-        return result;
+        const [createdJobId, created] = result;
+
+        return {
+            jobId: createdJobId,
+            created: created === "1"
+        };
 
     } catch (error) {
         console.error("Error adding job:", error);

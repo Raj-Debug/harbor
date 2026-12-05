@@ -1,4 +1,4 @@
-const redis = require("../config/redis").redis;
+const { redis } = require("../config/redis");
 
 function loadRecoveryScript() {
     const fs = require("fs");
@@ -24,7 +24,8 @@ async function recoverJobs() {
                 "harbor:queue:leases",
                 "harbor:queue:processing",
                 "harbor:queue:waiting",
-                `harbor:job:${jobId}`
+                `harbor:job:${jobId}`,
+                "harbor:queue:dead"
             ],
             arguments: [jobId, Date.now().toString()]
         });

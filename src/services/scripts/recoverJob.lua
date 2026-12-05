@@ -16,9 +16,31 @@ end
 
 redis.call("ZREM", KEYS[1], jobId)
 redis.call("LREM", KEYS[2], 0, jobId)
-redis.call("LREM", KEYS[3], 0, jobId)
-redis.call("RPUSH", KEYS[3], jobId)
-redis.call("HSET", KEYS[4], "status", "waiting")
 redis.call("HDEL", KEYS[4], "ownershipToken")
 
-return 1;
+local attempts = (tonumber(redis.call("HGET", KEYS[4], "attempts")) or 0) + 1
+local maxAttempts = tonumber(redis.call("HGET", KEYS[4], "maxAttempts")) or 3
+
+if attempts >= maxAttempts then
+    redis.call("LREM", KEYS[5], 0, jobId)
+    redis.call("RPUSH", KEYS[5], jobId)
+    redis.call(
+        "HSET",
+        KEYS[4],
+        "status", "dead",
+        "attempts", attempts,
+        "failedReason", "Lease expired"
+    )
+    return 2
+end
+
+redis.call("LREM", KEYS[3], 0, jobId)
+redis.call("RPUSH", KEYS[3], jobId)
+redis.call(
+    "HSET",
+    KEYS[4],
+    "status", "waiting",
+    "attempts", attempts
+)
+
+return 1

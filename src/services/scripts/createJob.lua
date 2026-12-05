@@ -11,7 +11,7 @@ if existingJobId then
         return "CONFLICT"
     end
 
-    return existingJobId
+    return { existingJobId, "0" }
 end
 
 local jobId = ARGV[1]
@@ -31,4 +31,4 @@ redis.call("HSET", KEYS[2],
 redis.call("SET", KEYS[1], jobId)
 redis.call("RPUSH", KEYS[3], jobId)
 
-return jobId
+return { jobId, "1" }

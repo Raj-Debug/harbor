@@ -22,7 +22,6 @@ function startTrackedJob() {
 async function startWorker() {
     await connectRedis();
 
-    startScheduler();
 
     console.log("Harbor worker started");
 

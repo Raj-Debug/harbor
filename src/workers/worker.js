@@ -216,7 +216,7 @@ async function processJob() {
             redis.call(
                 "HSET",
                 KEYS[1],
-                "status", "failed",
+                "status", "dead",
                 "attempts", ARGV[2],
                 "failedReason", ARGV[5],
                 "deadAt", ARGV[7]

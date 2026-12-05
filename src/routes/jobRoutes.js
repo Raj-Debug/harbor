@@ -20,13 +20,9 @@ router.post("/", async (req, res) => {
             });
         }
 
-        const jobId = await addJob(
-            name,
-            data,
-            idempotencyKey
-        );
+        const { jobId, created } = await addJob(name, data, idempotencyKey);
 
-        res.status(201).json({
+        res.status(created ? 201 : 200).json({
             jobId,
             status: "waiting"
         });
