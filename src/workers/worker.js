@@ -83,6 +83,8 @@ async function processJob() {
     let attempts = Number(job.attempts);
     let heartbeatTimer;
 
+     let startTime = Date.now();
+
     try {
         // 2. Validate job data
         if (Object.keys(job).length === 0) {
@@ -124,20 +126,37 @@ async function processJob() {
             return false;
         }
 
+
         attempts = attemptResult;
 
-        // 5. Find the appropriate handler
-        const handler = handlers[job.name];
+        const url=job.url;
+        const method=job.method;
+        const headers=job.headers ? JSON.parse(job.headers) : {};
+        const payload=job.payload ? JSON.parse(job.payload) : null;
+        const timeoutMs=job.timeoutMs ? Number(job.timeoutMs) : 5000;
 
-        if (!handler) {
-            throw new Error(`Unknown job type: ${job.name}`);
-        }
+       
+       startTime = Date.now();
+      const response = await fetch(url, {
+    method,
+    headers: {
+        "Content-Type": "application/json",
+        ...headers,
+    },
+    body: payload ? JSON.stringify(payload) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+});
 
-        // 6. Execute the handler
-        await handler(JSON.parse(job.data), {
-            jobId,
-            idempotencyKey: job.idempotencyKey
-        });
+if (!response.ok) {
+    const err = new Error(`HTTP request failed with status ${response.status}`);
+    err.statusCode = response.status;
+    throw err;
+}
+
+       const lastAttemptDuration = Date.now() - startTime;
+       const lastAttemptStatusCode = response.status;
+       const lastAttemptedAt = startTime;
+       const lasterror = "";
 
         // 7. Verify ownership and mark job completed
         const completionResult = await redis.eval(
@@ -156,7 +175,11 @@ async function processJob() {
                 "HSET",
                 KEYS[1],
                 "status", "completed",
-                "completedAt", ARGV[2]
+                "completedAt", ARGV[2],
+                "lastAttemptDuration", ARGV[3],
+                "lastAttemptStatusCode", ARGV[4],
+                "lastAttemptedAt", ARGV[5],
+                "lastError", ARGV[6]
             )
 
             return 1
@@ -165,7 +188,12 @@ async function processJob() {
                 keys: [`harbor:job:${jobId}`],
                 arguments: [
                     ownershipToken,
-                    Date.now().toString()
+                    Date.now().toString(),
+                    lastAttemptDuration.toString(),
+                    lastAttemptStatusCode.toString(),
+                    lastAttemptedAt.toString(),
+                    lasterror,
+
                 ]
             }
         );
@@ -181,6 +209,11 @@ async function processJob() {
         const delay = 1000 * (2 ** (attempts - 1));
         const maxAttempts = Number(job.maxAttempts);
         const retryAt = Date.now() + delay;
+
+        const lasterror = error.message;
+        const lastAttemptedAt = Date.now();
+        const laststatusCode = error.response ? error.response.status : null;
+        const lastAttemptDuration = Date.now() - lastAttemptedAt;
 
         const failureResult = await redis.eval(
             `
@@ -200,7 +233,10 @@ async function processJob() {
                     KEYS[1],
                     "status", "delayed",
                     "attempts", ARGV[2],
-                    "failedReason", ARGV[5]
+                    "failedReason", ARGV[5],
+                    "lastAttemptedAt", ARGV[7],
+                    "lastAttemptDuration", ARGV[8],
+                    "lastAttemptStatusCode", ARGV[9]
                 )
 
                 redis.call(
@@ -237,7 +273,9 @@ async function processJob() {
                     retryAt.toString(),
                     error.message,
                     jobId,
-                    Date.now().toString()
+                    Date.now().toString(),
+                    lastAttemptDuration.toString(),
+                    laststatusCode ? laststatusCode.toString() : "null"
                 ]
             }
         );

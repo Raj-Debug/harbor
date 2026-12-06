@@ -10,17 +10,59 @@ const {
 } = require("../services/queue");
 
 // Submit a new job
+const ALLOWED_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
 router.post("/", async (req, res) => {
     try {
-        const { name, data, idempotencyKey } = req.body || {};
+        const {
+            url,
+            payload,
+            method = "POST",
+            headers = {},
+            timeoutMs = 5000,
+            idempotencyKey
+        } = req.body || {};
 
-        if (typeof name !== "string" || name.trim().length === 0 || data === undefined || data === null) {
-            return res.status(400).json({
-                error: "Job name and data are required"
-            });
+        // 1. Validate URL
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(url);
+        } catch {
+            return res.status(400).json({ error: "A valid url is required" });
+        }
+        if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+            return res.status(400).json({ error: "URL must use http or https" });
         }
 
-        const { jobId, created } = await addJob(name, data, idempotencyKey);
+        // 2. Validate payload
+        if (payload === undefined || payload === null) {
+            return res.status(400).json({ error: "payload is required" });
+        }
+
+        // 3. Validate method, headers, timeoutMs
+        const normalizedMethod = String(method).toUpperCase();
+        if (!ALLOWED_METHODS.has(normalizedMethod)) {
+            return res.status(400).json({ error: "method must be POST, PUT, or PATCH" });
+        }
+
+        if (typeof headers !== "object" || Array.isArray(headers) || headers === null) {
+            return res.status(400).json({ error: "headers must be a plain object" });
+        }
+
+        if (typeof timeoutMs !== "number" || timeoutMs < 100 || timeoutMs > 30000) {
+            return res.status(400).json({ error: "timeoutMs must be a number between 100 and 30000" });
+        }
+
+        const { jobId, created } = await addJob(
+            {
+                url: parsedUrl.toString(),
+                method: normalizedMethod,
+                headers,
+                payload,
+                timeoutMs
+            },
+            idempotencyKey
+        );
 
         res.status(created ? 201 : 200).json({
             jobId,

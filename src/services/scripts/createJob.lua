@@ -7,7 +7,7 @@ if existingJobId then
         "requestHash"
     )
 
-    if existingRequestHash ~= ARGV[6] then
+    if existingRequestHash ~= ARGV[9] then
         return "CONFLICT"
     end
 
@@ -18,14 +18,17 @@ local jobId = ARGV[1]
 
 redis.call("HSET", KEYS[2],
     "jobId", jobId,
-    "name", ARGV[2],
+    "url", ARGV[2],
+    "method", ARGV[3],
+    "headers", ARGV[4],
+    "payload", ARGV[5],
+    "timeoutMs", ARGV[6],
     "attempts", "0",
     "maxAttempts", "3",
-    "createdAt", ARGV[4],
-    "data", ARGV[3],
+    "createdAt", ARGV[7],
     "status", "waiting",
-    "idempotencyKey", ARGV[5],
-    "requestHash", ARGV[6]
+    "idempotencyKey", ARGV[8],
+    "requestHash", ARGV[9]
 )
 
 redis.call("SET", KEYS[1], jobId)

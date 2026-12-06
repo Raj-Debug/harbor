@@ -16,16 +16,16 @@ const retryDeadJobScript = fs.readFileSync(
 );
 
 // Create a new job
+// Create a new job
 async function addJob(
-    name,
-    data,
+    { url, method, headers, payload, timeoutMs },
     idempotencyKey = randomUUID()
 ) {
     try {
         const jobId = randomUUID();
 
         const requestHash = createHash("sha256")
-            .update(JSON.stringify({ name, data }))
+            .update(JSON.stringify({ url, method, headers, payload, timeoutMs }))
             .digest("hex");
 
         const result = await redis.eval(createJobScript, {
@@ -36,8 +36,11 @@ async function addJob(
             ],
             arguments: [
                 jobId,
-                name,
-                JSON.stringify(data),
+                url,
+                method,
+                JSON.stringify(headers),
+                JSON.stringify(payload),
+                String(timeoutMs),
                 Date.now().toString(),
                 idempotencyKey,
                 requestHash
@@ -77,7 +80,9 @@ async function getJob(jobId) {
 
         return {
             ...job,
-            data: JSON.parse(job.data),
+            headers: job.headers ? JSON.parse(job.headers) : {},
+            payload: job.payload ? JSON.parse(job.payload) : null,
+            timeoutMs: job.timeoutMs ? Number(job.timeoutMs) : 5000,
             attempts: Number(job.attempts),
             maxAttempts: Number(job.maxAttempts),
             createdAt: Number(job.createdAt)
