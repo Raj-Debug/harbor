@@ -1,5 +1,6 @@
 
 const { randomUUID } = require("crypto");
+const { randomUUID, createHmac } = require("crypto");
 const redis = require("../config/redis").redis;
 const handlers = require("../handlers");
 
@@ -129,32 +130,47 @@ async function processJob() {
 
         attempts = attemptResult;
 
-        const url=job.url;
-        const method=job.method;
-        const headers=job.headers ? JSON.parse(job.headers) : {};
-        const payload=job.payload ? JSON.parse(job.payload) : null;
-        const timeoutMs=job.timeoutMs ? Number(job.timeoutMs) : 5000;
+        const url = job.url;
+        const method = job.method;
+        const headers = job.headers ? JSON.parse(job.headers) : {};
+        const payload = job.payload ? JSON.parse(job.payload) : null;
+        const timeoutMs = job.timeoutMs ? Number(job.timeoutMs) : 5000;
 
-       
-       startTime = Date.now();
-      const response = await fetch(url, {
-    method,
-    headers: {
-        "Content-Type": "application/json",
-        ...headers,
-    },
-    body: payload ? JSON.stringify(payload) : undefined,
-    signal: AbortSignal.timeout(timeoutMs),
-});
+        // 1. Serialize once so the exact string we sign is the exact string we send
+        const rawBody = payload ? JSON.stringify(payload) : "";
+        const timestamp = Date.now().toString();
+        const signingSecret = job.signingSecret || process.env.HARBOR_SIGNING_SECRET || "harbor-dev-secret";
 
-if (!response.ok) {
-    const err = new Error(`HTTP request failed with status ${response.status}`);
-    err.statusCode = response.status;
+        // 2. Compute HMAC-SHA256 over "<timestamp>.<rawBody>"
+        const signature = createHmac("sha256", signingSecret)
+            .update(`${timestamp}.${rawBody}`)
+            .digest("hex");
+
+        startTime = Date.now();
+        const res = await fetch(url, {
+            method,
+            headers: {
+                "Content-Type": "application/json",
+                ...headers,
+                // Place Harbor headers AFTER custom headers so user headers cannot spoof them
+                "X-Harbor-Job-Id": jobId,
+                "X-Harbor-Attempt": attempts.toString(),
+                "X-Harbor-Timestamp": timestamp,
+                "X-Harbor-Signature": `sha256=${signature}`,
+            },
+            body: payload ? rawBody : undefined,
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+
+
+if (!res.ok) {
+    const err = new Error(`HTTP request failed with status ${res.status}`);
+    err.statusCode = res.status;
     throw err;
 }
 
        const lastAttemptDuration = Date.now() - startTime;
-       const lastAttemptStatusCode = response.status;
+       const lastAttemptStatusCode = res.status;
        const lastAttemptedAt = startTime;
        const lasterror = "";
 
@@ -203,17 +219,25 @@ if (!response.ok) {
         } else {
             console.log(`Job completed: ${jobId}`);
         }
-
-    } catch (error) {
         // 8. Schedule retry or mark permanently failed
-        const delay = 1000 * (2 ** (attempts - 1));
-        const maxAttempts = Number(job.maxAttempts);
-        const retryAt = Date.now() + delay;
+        } catch (error) {
+    console.log("DEBUG CATCH:", error.message, "statusCode =", error.statusCode);
 
-        const lasterror = error.message;
-        const lastAttemptedAt = Date.now();
-        const laststatusCode = error.response ? error.response.status : null;
-        const lastAttemptDuration = Date.now() - lastAttemptedAt;
+        const now = Date.now();
+        const baseDelay = 1000 * (2 ** (attempts - 1));
+        const delay = Math.floor(baseDelay * (0.5 + Math.random() * 0.5)); // equal jitter
+        const maxAttempts = Number(job.maxAttempts);
+        const retryAt = now + delay;
+
+        const lastAttemptedAt = startTime;
+        const lastStatusCode = error.statusCode ?? null;
+        const lastAttemptDuration = now - startTime;
+
+        const isRetryable =
+            lastStatusCode >= 500 ||
+            lastStatusCode === 429 ||
+            lastStatusCode === 408 ||
+            (lastStatusCode === null && error?.code !== "ERR_INVALID_URL");
 
         const failureResult = await redis.eval(
             `
@@ -227,7 +251,7 @@ if (!response.ok) {
                 return 0
             end
 
-            if tonumber(ARGV[2]) < tonumber(ARGV[3]) then
+            if ARGV[10] == "true" and tonumber(ARGV[2]) < tonumber(ARGV[3]) then
                 redis.call(
                     "HSET",
                     KEYS[1],
@@ -255,17 +279,20 @@ if (!response.ok) {
                 "status", "dead",
                 "attempts", ARGV[2],
                 "failedReason", ARGV[5],
-                "deadAt", ARGV[7]
+                "deadAt", ARGV[11],
+                "lastAttemptedAt", ARGV[7],
+                "lastAttemptDuration", ARGV[8],
+                "lastAttemptStatusCode", ARGV[9]
             )
-           redis.call("RPUSH", KEYS[3], ARGV[6])
+            redis.call("RPUSH", KEYS[3], ARGV[6])
             return 2
             `,
             {
-               keys: [
-    `harbor:job:${jobId}`,
-    "harbor:queue:delayed",
-    "harbor:queue:dead"
-],
+                keys: [
+                    `harbor:job:${jobId}`,
+                    "harbor:queue:delayed",
+                    "harbor:queue:dead"
+                ],
                 arguments: [
                     ownershipToken,
                     attempts.toString(),
@@ -273,9 +300,11 @@ if (!response.ok) {
                     retryAt.toString(),
                     error.message,
                     jobId,
-                    Date.now().toString(),
+                    lastAttemptedAt.toString(),
                     lastAttemptDuration.toString(),
-                    laststatusCode ? laststatusCode.toString() : "null"
+                    lastStatusCode !== null ? lastStatusCode.toString() : "null",
+                    isRetryable.toString(),
+                    now.toString()
                 ]
             }
         );
@@ -283,11 +312,10 @@ if (!response.ok) {
         if (failureResult === 0) {
             console.log(`Lost ownership of job: ${jobId}`);
         } else if (failureResult === 1) {
-            console.log(`Job scheduled for retry: ${jobId}`);
+            console.log(`Job scheduled for retry in ${delay}ms: ${jobId}`);
         } else {
             console.error(`Job permanently failed: ${jobId}`);
         }
-
     } finally {
         // 9. Stop heartbeat
         clearInterval(heartbeatTimer);
