@@ -32,21 +32,26 @@ async function moveDueJobs() {
     }
 }
 
-async function startScheduler() {
+async function startScheduler(shouldStop = () => false) {
     console.log("Harbor scheduler started");
 
-    while (true) {
+    while (!shouldStop()) {
         try {
             await moveDueJobs();
-           await recoverJobs();
+            await recoverJobs();
         } catch (error) {
-            console.error("Scheduler error:", error);
+            if (!shouldStop()) {
+                console.error("Scheduler error:", error);
+            }
         }
 
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (!shouldStop()) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
     }
-}
 
+    console.log("Scheduler stopped cleanly.");
+}
 module.exports = {
     moveDueJobs,
     startScheduler

@@ -4,8 +4,10 @@ const app = express();
 
 app.use(express.json());
 
+const systemRoutes = require("./routes/systemRoutes");
 const jobRoutes = require("./routes/jobRoutes");
 
+app.use("/", systemRoutes);
 app.use("/jobs", jobRoutes);
 
 app.get("/health", (req, res) => {

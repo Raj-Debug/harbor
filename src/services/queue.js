@@ -72,21 +72,26 @@ async function addJob(
 // Retrieve a job
 async function getJob(jobId) {
     try {
-        const job = await redis.hGetAll(`harbor:job:${jobId}`);
+        const raw = await redis.hGetAll(`harbor:job:${jobId}`);
 
-        if (Object.keys(job).length === 0) {
+        if (Object.keys(raw).length === 0) {
             return null;
         }
 
-        return {
-            ...job,
-            headers: job.headers ? JSON.parse(job.headers) : {},
-            payload: job.payload ? JSON.parse(job.payload) : null,
-            timeoutMs: job.timeoutMs ? Number(job.timeoutMs) : 5000,
-            attempts: Number(job.attempts),
-            maxAttempts: Number(job.maxAttempts),
-            createdAt: Number(job.createdAt)
-        };
+     // Inside getJob(jobId) after const raw = await redis.hGetAll(`harbor:job:${jobId}`);
+return {
+    ...raw,
+    headers: raw.headers ? JSON.parse(raw.headers) : {},
+    payload: raw.payload ? JSON.parse(raw.payload) : null,
+    timeoutMs: Number(raw.timeoutMs),
+    attempts: Number(raw.attempts),
+    maxAttempts: Number(raw.maxAttempts),
+    createdAt: Number(raw.createdAt),
+    deadAt: raw.deadAt ? Number(raw.deadAt) : null,
+    lastAttemptedAt: raw.lastAttemptedAt ? Number(raw.lastAttemptedAt) : null,
+    lastAttemptDuration: raw.lastAttemptDuration ? Number(raw.lastAttemptDuration) : null,
+    lastAttemptStatusCode: raw.lastAttemptStatusCode ? Number(raw.lastAttemptStatusCode) : null,
+};
 
     } catch (error) {
         console.error("Error retrieving job:", error);

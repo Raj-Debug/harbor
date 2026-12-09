@@ -1,5 +1,5 @@
 
-const { randomUUID } = require("crypto");
+
 const { randomUUID, createHmac } = require("crypto");
 const redis = require("../config/redis").redis;
 const handlers = require("../handlers");
@@ -129,38 +129,37 @@ async function processJob() {
 
 
         attempts = attemptResult;
+const url = job.url;
+const method = job.method;
+const headers = job.headers ? JSON.parse(job.headers) : {};
+const payload = job.payload ? JSON.parse(job.payload) : null;
+const timeoutMs = job.timeoutMs ? Number(job.timeoutMs) : 5000;
 
-        const url = job.url;
-        const method = job.method;
-        const headers = job.headers ? JSON.parse(job.headers) : {};
-        const payload = job.payload ? JSON.parse(job.payload) : null;
-        const timeoutMs = job.timeoutMs ? Number(job.timeoutMs) : 5000;
+// Serialize once so the exact string signed is the exact string transmitted
+const rawBody = payload ? JSON.stringify(payload) : "";
+const timestamp = Date.now().toString();
+const signingSecret = job.signingSecret || process.env.HARBOR_SIGNING_SECRET || "harbor-dev-secret";
 
-        // 1. Serialize once so the exact string we sign is the exact string we send
-        const rawBody = payload ? JSON.stringify(payload) : "";
-        const timestamp = Date.now().toString();
-        const signingSecret = job.signingSecret || process.env.HARBOR_SIGNING_SECRET || "harbor-dev-secret";
+const signature = createHmac("sha256", signingSecret)
+    .update(`${timestamp}.${rawBody}`)
+    .digest("hex");
 
-        // 2. Compute HMAC-SHA256 over "<timestamp>.<rawBody>"
-        const signature = createHmac("sha256", signingSecret)
-            .update(`${timestamp}.${rawBody}`)
-            .digest("hex");
+startTime = Date.now();
+const res = await fetch(url, {
+    method,
+    headers: {
+        "Content-Type": "application/json",
+        ...headers,
+        // Placed after ...headers so user headers cannot spoof Harbor headers
+        "X-Harbor-Job-Id": jobId,
+        "X-Harbor-Attempt": attempts.toString(),
+        "X-Harbor-Timestamp": timestamp,
+        "X-Harbor-Signature": `sha256=${signature}`,
+    },
+    body: payload ? rawBody : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+});
 
-        startTime = Date.now();
-        const res = await fetch(url, {
-            method,
-            headers: {
-                "Content-Type": "application/json",
-                ...headers,
-                // Place Harbor headers AFTER custom headers so user headers cannot spoof them
-                "X-Harbor-Job-Id": jobId,
-                "X-Harbor-Attempt": attempts.toString(),
-                "X-Harbor-Timestamp": timestamp,
-                "X-Harbor-Signature": `sha256=${signature}`,
-            },
-            body: payload ? rawBody : undefined,
-            signal: AbortSignal.timeout(timeoutMs),
-        });
 
 
 if (!res.ok) {
