@@ -12,51 +12,6 @@ const claimJobScript = fs.readFileSync(
     "utf8"
 );
 
-// Renew the lease every 10 seconds
-function startLeaseHeartbeat(jobId, ownershipToken) {
-    const timer = setInterval(async () => {
-        try {
-            await redis.eval(
-                `
-                local currentToken = redis.call(
-                    "HGET",
-                    KEYS[1],
-                    "ownershipToken"
-                )
-
-                if currentToken ~= ARGV[1] then
-                    return 0
-                end
-
-                redis.call(
-                    "ZADD",
-                    KEYS[2],
-                    ARGV[2],
-                    ARGV[3]
-                )
-
-                return 1
-                `,
-                {
-                    keys: [
-                        `harbor:job:${jobId}`,
-                        "harbor:queue:leases"
-                    ],
-                    arguments: [
-                        ownershipToken,
-                        (Date.now() + 30000).toString(),
-                        jobId
-                    ]
-                }
-            );
-        } catch (error) {
-            console.error("Heartbeat error:", error.message);
-        }
-    }, 10000);
-
-    return timer;
-}
-
 async function processJob() {
     // 1. Atomically claim a job
     const ownershipToken = randomUUID();
@@ -69,7 +24,7 @@ async function processJob() {
         ],
         arguments: [
             ownershipToken,
-            (Date.now() + 30000).toString()
+            Date.now().toString()
         ]
     });
 
@@ -82,9 +37,8 @@ async function processJob() {
 
     const job = await redis.hGetAll(`harbor:job:${jobId}`);
     let attempts = Number(job.attempts);
-    let heartbeatTimer;
 
-     let startTime = Date.now();
+    let startTime = Date.now();
 
     try {
         // 2. Validate job data
@@ -92,10 +46,7 @@ async function processJob() {
             throw new Error("Job data not found");
         }
 
-        // 3. Start lease heartbeat
-        heartbeatTimer = startLeaseHeartbeat(jobId, ownershipToken);
-
-        // 4. Verify ownership and increment attempts atomically before any
+        // 3. Verify ownership and increment attempts atomically before any
         // failure-prone job processing, including handler lookup.
         const attemptResult = await redis.eval(
             `
@@ -316,10 +267,7 @@ if (!res.ok) {
             console.error(`Job permanently failed: ${jobId}`);
         }
     } finally {
-        // 9. Stop heartbeat
-        clearInterval(heartbeatTimer);
-
-        // 10. Clean up only if we still own the job
+        // 9. Clean up only if we still own the job
         await redis.eval(
             `
             local currentToken = redis.call(

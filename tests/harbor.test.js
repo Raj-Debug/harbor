@@ -16,9 +16,10 @@ const { redis, connectRedis } = require("../src/config/redis");
 const app = require("../src/app");
 const { processJob } = require("../src/workers/worker");
 const { moveDueJobs } = require("../src/services/scheduler");
+const { recoverJobs } = require("../src/services/recovery");
 
 // 2. Verify this matches your DLQ retry route in Express
-const dlqRetryPath = (jobId) => `/jobs/${jobId}/retry`;;
+const dlqRetryPath = (jobId) => `/jobs/${jobId}/retry`;
 
 let apiServer;
 let apiBaseUrl;
@@ -27,6 +28,7 @@ let receiverUrl;
 
 let nextResponseStatus = 200;
 let receivedRequests = [];
+let onWebhookRequest = null;
 
 async function fetchJob(jobId) {
     const res = await fetch(`${apiBaseUrl}/jobs/${jobId}`);
@@ -53,12 +55,15 @@ before(async () => {
             req.on("data", (chunk) => {
                 rawBody += chunk;
             });
-            req.on("end", () => {
+            req.on("end", async () => {
                 receivedRequests.push({
                     method: req.method,
                     headers: req.headers,
                     rawBody,
                 });
+                if (onWebhookRequest) {
+                    await onWebhookRequest();
+                }
                 res.writeHead(nextResponseStatus, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ ok: nextResponseStatus < 400 }));
             });
@@ -77,6 +82,7 @@ beforeEach(async () => {
     await redis.flushDb();
     nextResponseStatus = 200;
     receivedRequests = [];
+    onWebhookRequest = null;
 });
 
 after(async () => {
@@ -274,5 +280,169 @@ describe("Harbor Integration Suite", () => {
         const stats = await (await fetch(`${apiBaseUrl}/stats`)).json();
         assert.equal(Number(stats.queues.waiting), 0);
         assert.equal(Number(stats.queues.processing), 0);
+    });
+
+    it("7. skips idempotency tracking when omitted and rejects mismatched key reuse with 409", async () => {
+        const payload = { event: "order.created", orderId: 101 };
+
+        const res1 = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: receiverUrl, payload }),
+        });
+        const res2 = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: receiverUrl, payload }),
+        });
+
+        assert.equal(res1.status, 201);
+        assert.equal(res2.status, 201);
+
+        const job1 = await res1.json();
+        const job2 = await res2.json();
+        assert.notEqual(job1.jobId, job2.jobId);
+
+        const idempotencyKeys = await redis.keys("harbor:idempotency:*");
+        assert.equal(idempotencyKeys.length, 0);
+
+        const keyedRes = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                url: receiverUrl,
+                payload,
+                idempotencyKey: "order-101",
+            }),
+        });
+        assert.equal(keyedRes.status, 201);
+
+        const replayRes = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                url: receiverUrl,
+                payload,
+                idempotencyKey: "order-101",
+            }),
+        });
+        assert.equal(replayRes.status, 200);
+
+        const conflictRes = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                url: receiverUrl,
+                payload: { event: "order.created", orderId: 999 },
+                idempotencyKey: "order-101",
+            }),
+        });
+        assert.equal(conflictRes.status, 409);
+    });
+
+    it("8. assigns fixed timeoutMs + 10000ms lease without heartbeat and cleans up on completion", async () => {
+        const timeoutMs = 2500;
+        const createRes = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                url: receiverUrl,
+                method: "POST",
+                timeoutMs,
+                payload: { event: "lease.check" },
+            }),
+        });
+        const { jobId } = await createRes.json();
+
+        let markRequestArrived;
+        const requestArrived = new Promise((resolve) => {
+            markRequestArrived = resolve;
+        });
+        let releaseWebhook;
+        const webhookReleased = new Promise((resolve) => {
+            releaseWebhook = resolve;
+        });
+
+        onWebhookRequest = async () => {
+            markRequestArrived();
+            await webhookReleased;
+        };
+
+        const beforeClaim = Date.now();
+        const workerPromise = processJob();
+        await requestArrived;
+        const afterClaim = Date.now();
+
+        const leaseScore = await redis.zScore("harbor:queue:leases", jobId);
+        assert.ok(leaseScore !== null, "Expected active lease in harbor:queue:leases");
+        assert.ok(
+            leaseScore >= beforeClaim + timeoutMs + 10000 &&
+                leaseScore <= afterClaim + timeoutMs + 10000,
+            `Expected fixed lease around now + ${timeoutMs} + 10000, got ${leaseScore}`
+        );
+
+        releaseWebhook();
+        await workerPromise;
+
+        const leaseAfter = await redis.zScore("harbor:queue:leases", jobId);
+        assert.equal(leaseAfter, null);
+        const job = await fetchJob(jobId);
+        assert.equal(job.status, "completed");
+    });
+
+    it("9. recovers expired leases and fences out the stale worker", async () => {
+        const createRes = await fetch(`${apiBaseUrl}/jobs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                url: receiverUrl,
+                method: "POST",
+                timeoutMs: 2000,
+                payload: { event: "lease.recover" },
+            }),
+        });
+        const { jobId } = await createRes.json();
+
+        let markRequestArrived;
+        const requestArrived = new Promise((resolve) => {
+            markRequestArrived = resolve;
+        });
+        let releaseWebhook;
+        const webhookReleased = new Promise((resolve) => {
+            releaseWebhook = resolve;
+        });
+
+        onWebhookRequest = async () => {
+            markRequestArrived();
+            await webhookReleased;
+        };
+
+        const staleWorker = processJob();
+        try {
+            await requestArrived;
+
+            // Force lease expiration and run recovery while stale worker is still in flight
+            await redis.zAdd("harbor:queue:leases", { score: Date.now() - 10, value: jobId });
+            await recoverJobs();
+
+            const recoveredJob = await fetchJob(jobId);
+            assert.equal(recoveredJob.status, "waiting");
+            assert.equal(Number(recoveredJob.attempts), 2);
+            assert.equal(recoveredJob.ownershipToken, undefined);
+        } finally {
+            // Release stale worker; its completion/cleanup must be fenced out
+            releaseWebhook();
+            await staleWorker;
+        }
+
+        const afterStaleWorker = await fetchJob(jobId);
+        assert.equal(afterStaleWorker.status, "waiting");
+
+        // Fresh worker picks up and completes the recovered job
+        onWebhookRequest = null;
+        await processJob();
+        const finalJob = await fetchJob(jobId);
+        assert.equal(finalJob.status, "completed");
+        assert.equal(Number(finalJob.attempts), 3);
     });
 });

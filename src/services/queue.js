@@ -16,21 +16,28 @@ const retryDeadJobScript = fs.readFileSync(
 );
 
 // Create a new job
-// Create a new job
 async function addJob(
     { url, method, headers, payload, timeoutMs },
-    idempotencyKey = randomUUID()
+    idempotencyKey
 ) {
     try {
         const jobId = randomUUID();
+        const normalizedIdempotencyKey =
+            typeof idempotencyKey === "string" && idempotencyKey.trim().length > 0
+                ? idempotencyKey
+                : "";
 
-        const requestHash = createHash("sha256")
-            .update(JSON.stringify({ url, method, headers, payload, timeoutMs }))
-            .digest("hex");
+        const requestHash = normalizedIdempotencyKey
+            ? createHash("sha256")
+                .update(JSON.stringify({ url, method, headers, payload, timeoutMs }))
+                .digest("hex")
+            : "";
 
         const result = await redis.eval(createJobScript, {
             keys: [
-                `harbor:idempotency:${idempotencyKey}`,
+                normalizedIdempotencyKey
+                    ? `harbor:idempotency:${normalizedIdempotencyKey}`
+                    : "",
                 `harbor:job:${jobId}`,
                 "harbor:queue:waiting"
             ],
@@ -42,7 +49,7 @@ async function addJob(
                 JSON.stringify(payload),
                 String(timeoutMs),
                 Date.now().toString(),
-                idempotencyKey,
+                normalizedIdempotencyKey,
                 requestHash
             ]
         });

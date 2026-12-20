@@ -212,10 +212,10 @@
           <div class="mt-6 rounded-lg border border-slate-200 bg-white p-4 font-mono text-xs leading-6 text-bollard-gray">
             <div class="text-slate-navy font-semibold">Two processes, one Redis store</div>
             <div class="mt-1.5">
-              <span class="text-slate-navy">src/server.js</span> — Express HTTP API + delayed/recovery scheduler loop (1s tick)
+              <span class="text-slate-navy">src/server.js</span> — Express HTTP API (enqueues jobs and reads status, stats, and DLQ)
             </div>
             <div>
-              <span class="text-slate-navy">src/workers/index.js</span> — Worker loop (concurrency: 3) + scheduler + graceful shutdown
+              <span class="text-slate-navy">src/workers/index.js</span> — Worker loop (concurrency: 3) + delayed/recovery scheduler (1s tick) + graceful shutdown
             </div>
           </div>
         </section>
@@ -256,8 +256,8 @@
               <p class="mt-2 text-sm leading-6 text-bollard-gray">
                 When a worker claims a job, <code class="font-mono text-xs text-slate-navy">claimJob.lua</code> writes a
                 UUID <code class="font-mono text-xs text-slate-navy">ownershipToken</code> on the job hash and sets a
-                30-second expiry in <code class="font-mono text-xs text-slate-navy">harbor:queue:leases</code>. A heartbeat
-                renews the lease every 10s. Every update checks that the token still matches, so a slow worker whose lease
+                fixed lease expiry in <code class="font-mono text-xs text-slate-navy">harbor:queue:leases</code> at
+                <code class="font-mono text-xs text-slate-navy">now + timeoutMs + 10000</code> (up to 40s). Every update checks that the token still matches, so a slow worker whose lease
                 expired cannot overwrite a newer worker's result.
               </p>
             </div>
@@ -327,7 +327,7 @@
                   class="lifecycle-node flex flex-col items-center rounded-lg border border-slate-200 bg-dawn-mist px-3.5 py-2.5 text-center transition-colors hover:border-slate-300"
                 >
                   <span class="font-mono text-xs font-semibold text-slate-navy">processing</span>
-                  <span class="mt-0.5 text-[11px] text-bollard-gray">with 30s lease</span>
+                  <span class="mt-0.5 text-[11px] text-bollard-gray">with fixed lease</span>
                 </button>
 
                 <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
@@ -453,10 +453,10 @@ HARBOR_SIGNING_SECRET=harbor-dev-secret</code></pre>
                 >
                   Copy
                 </button>
-                <pre class="overflow-x-auto p-4 pr-20 font-mono text-xs leading-6 text-slate-100"><code># Terminal 1: API + scheduler
+                <pre class="overflow-x-auto p-4 pr-20 font-mono text-xs leading-6 text-slate-100"><code># Terminal 1: HTTP API
 npm start
 
-# Terminal 2: Worker (concurrency 3)
+# Terminal 2: Worker (concurrency 3) + scheduler/recovery
 npm run worker
 
 # Terminal 3: Local receiver that checks HMAC signatures
@@ -512,7 +512,7 @@ node test.js</code></pre>
                 <code class="font-mono text-xs">PUT</code>, <code class="font-mono text-xs">PATCH</code>; default <code class="font-mono text-xs">POST</code>),
                 <code class="font-mono text-xs text-slate-navy">headers</code> (plain object, default <code class="font-mono text-xs">{}</code>),
                 <code class="font-mono text-xs text-slate-navy">timeoutMs</code> (<code class="font-mono text-xs">100</code>–<code class="font-mono text-xs">30000</code>, default <code class="font-mono text-xs">5000</code>), and
-                <code class="font-mono text-xs text-slate-navy">idempotencyKey</code>. Each job is initialized with <code class="font-mono text-xs text-slate-navy">maxAttempts: 3</code>.
+                <code class="font-mono text-xs text-slate-navy">idempotencyKey</code> (optional string; when omitted, no <code class="font-mono text-xs">harbor:idempotency:*</code> key is created). Each job is initialized with <code class="font-mono text-xs text-slate-navy">maxAttempts: 3</code>.
               </p>
 
               <div class="mt-4 space-y-4">
@@ -1007,7 +1007,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));</code></pre>
         processing: {
           title: "processing (with lease)",
           key: "harbor:queue:processing (LIST) + harbor:queue:leases (ZSET)",
-          desc: "Worker sets a UUID ownershipToken and a 30s lease (renewed every 10s), increments attempts, and sends the webhook with AbortSignal.timeout(timeoutMs). Expired leases are reclaimed by recoverJob.lua.",
+          desc: "Worker sets a UUID ownershipToken and a fixed lease (now + timeoutMs + 10000), increments attempts, and sends the webhook with AbortSignal.timeout(timeoutMs). Expired leases are reclaimed by recoverJob.lua.",
           transitions: "completed | delayed | dead (or waiting via recoverJob.lua)",
         },
         completed: {

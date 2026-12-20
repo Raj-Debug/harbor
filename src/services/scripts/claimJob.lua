@@ -19,7 +19,9 @@ end
 
 -- 2. Prepare ownership information
 local ownershipToken = ARGV[1]
-local leaseExpiry = ARGV[2]
+local now = tonumber(ARGV[2])
+local timeoutMs = tonumber(redis.call("HGET", jobKey, "timeoutMs")) or 5000
+local leaseExpiry = now + timeoutMs + 10000
 
 -- 4. Move job into processing
 redis.call("LREM", KEYS[2], 0, jobId)
@@ -33,7 +35,7 @@ redis.call(
     "ownershipToken", ownershipToken
 )
 
--- 6. Create its lease
+-- 6. Create its fixed lease
 redis.call("ZADD", KEYS[3], leaseExpiry, jobId)
 
 return jobId

@@ -53,6 +53,14 @@ router.post("/", async (req, res) => {
             return res.status(400).json({ error: "timeoutMs must be a number between 100 and 30000" });
         }
 
+        if (
+            idempotencyKey !== undefined &&
+            idempotencyKey !== null &&
+            typeof idempotencyKey !== "string"
+        ) {
+            return res.status(400).json({ error: "idempotencyKey must be a string" });
+        }
+
         const { jobId, created } = await addJob(
             {
                 url: parsedUrl.toString(),
