@@ -4,10 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Harbor — Documentation</title>
-  <meta
-    name="description"
-    content="Documentation for Harbor, a Redis-backed webhook and background job queue built with Node.js, Express, and Lua."
-  />
+  <meta name="description" content="Developer documentation for Harbor." />
+  <link rel="icon" type="image/png" sizes="64x64" href="./assets/favicon.png" />
+  <link rel="apple-touch-icon" href="./assets/favicon.png" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -126,24 +125,6 @@
             </li>
             <li>
               <a
-                href="#architecture"
-                data-nav-link="architecture"
-                class="nav-link block rounded-md border-l-2 border-transparent px-2.5 py-1.5 font-medium text-bollard-gray transition-colors hover:text-slate-navy"
-              >
-                Architecture
-              </a>
-            </li>
-            <li>
-              <a
-                href="#job-lifecycle"
-                data-nav-link="job-lifecycle"
-                class="nav-link block rounded-md border-l-2 border-transparent px-2.5 py-1.5 font-medium text-bollard-gray transition-colors hover:text-slate-navy"
-              >
-                Job Lifecycle
-              </a>
-            </li>
-            <li>
-              <a
                 href="#quickstart"
                 data-nav-link="quickstart"
                 class="nav-link block rounded-md border-l-2 border-transparent px-2.5 py-1.5 font-medium text-bollard-gray transition-colors hover:text-slate-navy"
@@ -153,20 +134,29 @@
             </li>
             <li>
               <a
-                href="#api-reference"
-                data-nav-link="api-reference"
+                href="#api"
+                data-nav-link="api"
                 class="nav-link block rounded-md border-l-2 border-transparent px-2.5 py-1.5 font-medium text-bollard-gray transition-colors hover:text-slate-navy"
               >
-                API Reference
+                API
               </a>
             </li>
             <li>
               <a
-                href="#webhook-security"
-                data-nav-link="webhook-security"
+                href="#webhook-signing"
+                data-nav-link="webhook-signing"
                 class="nav-link block rounded-md border-l-2 border-transparent px-2.5 py-1.5 font-medium text-bollard-gray transition-colors hover:text-slate-navy"
               >
-                Webhook Security
+                Webhook Signing
+              </a>
+            </li>
+            <li>
+              <a
+                href="#how-it-works"
+                data-nav-link="how-it-works"
+                class="nav-link block rounded-md border-l-2 border-transparent px-2.5 py-1.5 font-medium text-bollard-gray transition-colors hover:text-slate-navy"
+              >
+                How It Works
               </a>
             </li>
             <li>
@@ -184,7 +174,6 @@
 
       <div class="border-t border-slate-200 pt-4 font-mono text-xs text-bollard-gray">
         <div>harbor v1.0.0</div>
-        <div class="mt-1">Express 5 · Redis 7</div>
       </div>
     </aside>
 
@@ -198,215 +187,24 @@
             Harbor
           </h1>
           <p class="mt-4 text-base leading-7 text-bollard-gray">
-            Harbor is a Redis-backed webhook and background job queue written in Node.js and Express.
-            You send an HTTP <code class="font-mono text-sm text-slate-navy">POST /jobs</code> request with a target URL
-            and JSON payload. Harbor stores the job in Redis, and a worker process delivers it with retries,
-            timeouts, and HMAC-SHA256 request signing.
+            Harbor accepts webhook jobs over HTTP, stores them in Redis, and delivers them from a separate worker
+            process with retries, timeouts, dead-letter replay, and HMAC-SHA256 signatures.
           </p>
           <p class="mt-3 text-base leading-7 text-bollard-gray">
-            Delivery is at-least-once: if a worker crashes mid-request or a downstream endpoint returns a 5xx error,
-            Harbor retries until the job succeeds or moves to the dead-letter queue (DLQ). Queue transitions run inside
-            Redis Lua scripts so workers do not step on each other.
+            Delivery is at-least-once: if a worker crashes mid-request or a target returns 5xx, the job retries up to
+            3 attempts before moving to the dead-letter queue.
           </p>
-
-          <div class="mt-6 rounded-lg border border-slate-200 bg-white p-4 font-mono text-xs leading-6 text-bollard-gray">
-            <div class="text-slate-navy font-semibold">Two processes, one Redis store</div>
-            <div class="mt-1.5">
-              <span class="text-slate-navy">src/server.js</span> — Express HTTP API (enqueues jobs and reads status, stats, and DLQ)
-            </div>
-            <div>
-              <span class="text-slate-navy">src/workers/index.js</span> — Worker loop (concurrency: 3) + delayed/recovery scheduler (1s tick) + graceful shutdown
-            </div>
-          </div>
         </section>
 
-        <!-- 2. Core Architecture -->
-        <section id="architecture">
-          <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
-            Architecture
-          </h2>
-          <p class="mt-2 text-sm leading-6 text-bollard-gray">
-            Each job is stored as a Redis hash (<code class="font-mono text-xs text-slate-navy">harbor:job:&lt;jobId&gt;</code>)
-            while queue membership lives in Redis lists and sorted sets.
-          </p>
-
-          <div class="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <!-- Card 1 -->
-            <div class="rounded-lg border border-slate-200 bg-white p-5">
-              <h3 class="font-heading text-base font-semibold text-slate-navy">
-                Atomic Lua State Machine
-              </h3>
-              <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Queue transitions run inside five Lua scripts in
-                <code class="font-mono text-xs text-slate-navy">src/services/scripts/</code>:
-                <code class="font-mono text-xs text-slate-navy">createJob.lua</code>,
-                <code class="font-mono text-xs text-slate-navy">claimJob.lua</code>,
-                <code class="font-mono text-xs text-slate-navy">promoteJob.lua</code>,
-                <code class="font-mono text-xs text-slate-navy">recoverJob.lua</code>, and
-                <code class="font-mono text-xs text-slate-navy">retryDeadJob.lua</code>.
-                Moving a job ID between queues and updating its hash status happen together in one Redis call.
-              </p>
-            </div>
-
-            <!-- Card 2 -->
-            <div class="rounded-lg border border-slate-200 bg-white p-5">
-              <h3 class="font-heading text-base font-semibold text-slate-navy">
-                Lease Fencing (<code class="font-mono text-sm">ownershipToken</code>)
-              </h3>
-              <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                When a worker claims a job, <code class="font-mono text-xs text-slate-navy">claimJob.lua</code> writes a
-                UUID <code class="font-mono text-xs text-slate-navy">ownershipToken</code> on the job hash and sets a
-                fixed lease expiry in <code class="font-mono text-xs text-slate-navy">harbor:queue:leases</code> at
-                <code class="font-mono text-xs text-slate-navy">now + timeoutMs + 10000</code> (up to 40s). Every update checks that the token still matches, so a slow worker whose lease
-                expired cannot overwrite a newer worker's result.
-              </p>
-            </div>
-
-            <!-- Card 3 -->
-            <div class="rounded-lg border border-slate-200 bg-white p-5">
-              <h3 class="font-heading text-base font-semibold text-slate-navy">
-                Error Classification &amp; Equal Jitter
-              </h3>
-              <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Permanent <code class="font-mono text-xs text-slate-navy">4xx</code> responses (except
-                <code class="font-mono text-xs text-slate-navy">408</code> and
-                <code class="font-mono text-xs text-slate-navy">429</code>) skip retries and go straight to the DLQ on
-                attempt 1. <code class="font-mono text-xs text-slate-navy">5xx</code> responses, timeouts, and network
-                errors retry up to <code class="font-mono text-xs text-slate-navy">maxAttempts</code> (3) with equal jitter:
-                <code class="font-mono text-xs text-slate-navy">1000 * 2^(attempts - 1) * (0.5 + rand * 0.5)</code> ms.
-              </p>
-            </div>
-
-            <!-- Card 4 -->
-            <div class="rounded-lg border border-slate-200 bg-white p-5">
-              <h3 class="font-heading text-base font-semibold text-slate-navy">
-                Dual Idempotency
-              </h3>
-              <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                On enqueue, passing <code class="font-mono text-xs text-slate-navy">idempotencyKey</code> to
-                <code class="font-mono text-xs text-slate-navy">POST /jobs</code> returns the existing
-                <code class="font-mono text-xs text-slate-navy">jobId</code> if the SHA-256 request hash matches, or
-                <code class="font-mono text-xs text-slate-navy">409</code> if it differs. On delivery, Harbor sends
-                <code class="font-mono text-xs text-slate-navy">X-Harbor-Job-Id</code> so receivers can deduplicate retries.
-              </p>
-            </div>
-          </div>
-        </section>
-
-        <!-- 3. Interactive Job Lifecycle -->
-        <section id="job-lifecycle">
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
-              Job Lifecycle
-            </h2>
-            <span class="font-mono text-xs text-bollard-gray">Click a state to inspect</span>
-          </div>
-          <p class="mt-2 text-sm leading-6 text-bollard-gray">
-            How a job moves across Redis queues from creation through delivery, retry, or DLQ replay.
-          </p>
-
-          <div class="mt-6 rounded-lg border border-slate-200 bg-white p-5 sm:p-6">
-            <div class="overflow-x-auto pb-2">
-              <div class="flex min-w-[620px] items-center justify-between gap-2">
-                <!-- waiting -->
-                <button
-                  type="button"
-                  data-state="waiting"
-                  class="lifecycle-node flex flex-col items-center rounded-lg border border-signal-cyan bg-signal-cyan/10 px-3.5 py-2.5 text-center transition-colors"
-                >
-                  <span class="font-mono text-xs font-semibold text-slate-navy">waiting</span>
-                  <span class="mt-0.5 text-[11px] text-bollard-gray">FIFO list</span>
-                </button>
-
-                <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
-
-                <!-- processing -->
-                <button
-                  type="button"
-                  data-state="processing"
-                  class="lifecycle-node flex flex-col items-center rounded-lg border border-slate-200 bg-dawn-mist px-3.5 py-2.5 text-center transition-colors hover:border-slate-300"
-                >
-                  <span class="font-mono text-xs font-semibold text-slate-navy">processing</span>
-                  <span class="mt-0.5 text-[11px] text-bollard-gray">with fixed lease</span>
-                </button>
-
-                <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
-
-                <!-- Branching outcomes -->
-                <div class="flex flex-col gap-2">
-                  <button
-                    type="button"
-                    data-state="completed"
-                    class="lifecycle-node flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-dawn-mist px-3 py-1.5 text-left transition-colors hover:border-slate-300"
-                  >
-                    <span class="font-mono text-xs font-semibold text-slate-navy">completed</span>
-                    <span class="text-[11px] text-bollard-gray">2xx</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    data-state="delayed"
-                    class="lifecycle-node flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-dawn-mist px-3 py-1.5 text-left transition-colors hover:border-slate-300"
-                  >
-                    <span class="font-mono text-xs font-semibold text-slate-navy">delayed</span>
-                    <span class="text-[11px] text-bollard-gray">equal jitter</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    data-state="dead"
-                    class="lifecycle-node flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-dawn-mist px-3 py-1.5 text-left transition-colors hover:border-slate-300"
-                  >
-                    <span class="font-mono text-xs font-semibold text-slate-navy">dead</span>
-                    <span class="text-[11px] text-bollard-gray">DLQ</span>
-                  </button>
-                </div>
-
-                <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
-
-                <!-- replayed -->
-                <button
-                  type="button"
-                  data-state="replayed"
-                  class="lifecycle-node flex flex-col items-center rounded-lg border border-slate-200 bg-dawn-mist px-3.5 py-2.5 text-center transition-colors hover:border-slate-300"
-                >
-                  <span class="font-mono text-xs font-semibold text-slate-navy">replayed</span>
-                  <span class="mt-0.5 text-[11px] text-bollard-gray">back to waiting</span>
-                </button>
-              </div>
-            </div>
-
-            <!-- Selected state detail -->
-            <div class="mt-5 rounded-md border border-slate-200 bg-dawn-mist p-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span id="lifecycle-title" class="font-mono text-sm font-semibold text-slate-navy">waiting</span>
-                <span id="lifecycle-key" class="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-xs text-bollard-gray">
-                  harbor:queue:waiting (LIST)
-                </span>
-              </div>
-              <p id="lifecycle-desc" class="mt-2 text-sm leading-6 text-bollard-gray">
-                Created, promoted, and replayed job IDs wait here. Workers pop from the head via claimJob.lua, skipping any stale ID whose hash status is no longer "waiting".
-              </p>
-              <div class="mt-2.5 font-mono text-xs text-bollard-gray">
-                <span class="font-semibold text-slate-navy">Next:</span>
-                <span id="lifecycle-transitions">processing (claimJob.lua)</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 4. Quickstart -->
+        <!-- 2. Quickstart -->
         <section id="quickstart">
           <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
             Quickstart
           </h2>
-          <p class="mt-2 text-sm leading-6 text-bollard-gray">
-            Start Redis with Docker Compose, set your environment variables, and run the API and worker processes.
-          </p>
 
-          <div class="mt-6 space-y-5">
+          <div class="mt-5 space-y-5">
             <div>
-              <h3 class="text-sm font-semibold text-slate-navy">1. Install packages and start Redis</h3>
+              <h3 class="text-sm font-semibold text-slate-navy">1. Install dependencies and start Redis</h3>
               <div class="code-block relative mt-2 overflow-hidden rounded-lg bg-slate-navy">
                 <button
                   type="button"
@@ -422,9 +220,8 @@ docker compose up -d</code></pre>
             <div>
               <h3 class="text-sm font-semibold text-slate-navy">2. Create <code class="font-mono text-xs">.env</code></h3>
               <p class="mt-1 text-sm text-bollard-gray">
-                Leave <code class="font-mono text-xs text-slate-navy">HARBOR_SIGNING_SECRET</code> as
-                <code class="font-mono text-xs text-slate-navy">harbor-dev-secret</code> when testing locally with
-                <code class="font-mono text-xs text-slate-navy">test.js</code> (it reads <code class="font-mono text-xs">process.env</code> directly without <code class="font-mono text-xs">dotenv</code>).
+                Keep <code class="font-mono text-xs text-slate-navy">HARBOR_SIGNING_SECRET=harbor-dev-secret</code> when
+                testing with <code class="font-mono text-xs text-slate-navy">test.js</code>, which defaults to that secret without loading <code class="font-mono text-xs">dotenv</code>.
               </p>
               <div class="code-block relative mt-2 overflow-hidden rounded-lg bg-slate-navy">
                 <button
@@ -440,12 +237,7 @@ HARBOR_SIGNING_SECRET=harbor-dev-secret</code></pre>
             </div>
 
             <div>
-              <h3 class="text-sm font-semibold text-slate-navy">3. Start the server, worker, and test receiver</h3>
-              <p class="mt-1 text-sm text-bollard-gray">
-                The repo includes <code class="font-mono text-xs text-slate-navy">test.js</code> (verifies signatures on port 4000) and
-                <code class="font-mono text-xs text-slate-navy">mockReceiver.js</code> (<code class="font-mono text-xs">/ok</code>,
-                <code class="font-mono text-xs">/fail</code>, <code class="font-mono text-xs">/slow</code>).
-              </p>
+              <h3 class="text-sm font-semibold text-slate-navy">3. Start the API, worker, and test receiver</h3>
               <div class="code-block relative mt-2 overflow-hidden rounded-lg bg-slate-navy">
                 <button
                   type="button"
@@ -456,16 +248,16 @@ HARBOR_SIGNING_SECRET=harbor-dev-secret</code></pre>
                 <pre class="overflow-x-auto p-4 pr-20 font-mono text-xs leading-6 text-slate-100"><code># Terminal 1: HTTP API
 npm start
 
-# Terminal 2: Worker (concurrency 3) + scheduler/recovery
+# Terminal 2: Worker + scheduler/recovery loop
 npm run worker
 
-# Terminal 3: Local receiver that checks HMAC signatures
+# Terminal 3 (optional): Local receiver verifying signatures on :4000
 node test.js</code></pre>
               </div>
             </div>
 
             <div>
-              <h3 class="text-sm font-semibold text-slate-navy">4. Send a test job</h3>
+              <h3 class="text-sm font-semibold text-slate-navy">4. Enqueue a job</h3>
               <div class="code-block relative mt-2 overflow-hidden rounded-lg bg-slate-navy">
                 <button
                   type="button"
@@ -485,17 +277,13 @@ node test.js</code></pre>
           </div>
         </section>
 
-        <!-- 5. API Reference -->
-        <section id="api-reference">
+        <!-- 3. API -->
+        <section id="api">
           <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
-            API Reference
+            API
           </h2>
-          <p class="mt-2 text-sm leading-6 text-bollard-gray">
-            Routes are registered in <code class="font-mono text-xs text-slate-navy">src/routes/jobRoutes.js</code> and
-            <code class="font-mono text-xs text-slate-navy">src/routes/systemRoutes.js</code>.
-          </p>
 
-          <div class="mt-8 space-y-10">
+          <div class="mt-6 space-y-10">
             <!-- POST /jobs -->
             <article class="border-t border-slate-200 pt-7">
               <div class="flex flex-wrap items-center gap-2.5">
@@ -505,14 +293,12 @@ node test.js</code></pre>
                 <h3 class="font-mono text-base font-semibold text-slate-navy">/jobs</h3>
               </div>
               <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Validates and enqueues a job. Required: <code class="font-mono text-xs text-slate-navy">url</code>
-                (<code class="font-mono text-xs">http</code> or <code class="font-mono text-xs">https</code>) and
-                <code class="font-mono text-xs text-slate-navy">payload</code>. Optional:
-                <code class="font-mono text-xs text-slate-navy">method</code> (<code class="font-mono text-xs">POST</code>,
-                <code class="font-mono text-xs">PUT</code>, <code class="font-mono text-xs">PATCH</code>; default <code class="font-mono text-xs">POST</code>),
-                <code class="font-mono text-xs text-slate-navy">headers</code> (plain object, default <code class="font-mono text-xs">{}</code>),
-                <code class="font-mono text-xs text-slate-navy">timeoutMs</code> (<code class="font-mono text-xs">100</code>–<code class="font-mono text-xs">30000</code>, default <code class="font-mono text-xs">5000</code>), and
-                <code class="font-mono text-xs text-slate-navy">idempotencyKey</code> (optional string; when omitted, no <code class="font-mono text-xs">harbor:idempotency:*</code> key is created). Each job is initialized with <code class="font-mono text-xs text-slate-navy">maxAttempts: 3</code>.
+                Requires <code class="font-mono text-xs text-slate-navy">url</code> (<code class="font-mono text-xs">http</code>/<code class="font-mono text-xs">https</code>)
+                and <code class="font-mono text-xs text-slate-navy">payload</code>. Optional:
+                <code class="font-mono text-xs text-slate-navy">method</code> (<code class="font-mono text-xs">POST</code>, <code class="font-mono text-xs">PUT</code>, <code class="font-mono text-xs">PATCH</code>; default <code class="font-mono text-xs">POST</code>),
+                <code class="font-mono text-xs text-slate-navy">headers</code> (default <code class="font-mono text-xs">{}</code>),
+                <code class="font-mono text-xs text-slate-navy">timeoutMs</code> (<code class="font-mono text-xs">100</code>–<code class="font-mono text-xs">30000</code>, default <code class="font-mono text-xs">5000</code>),
+                and <code class="font-mono text-xs text-slate-navy">idempotencyKey</code> (string). Jobs start with <code class="font-mono text-xs text-slate-navy">maxAttempts: 3</code>.
               </p>
 
               <div class="mt-4 space-y-4">
@@ -543,7 +329,7 @@ node test.js</code></pre>
 
                 <div>
                   <div class="mb-1.5 font-mono text-[11px] uppercase tracking-wider text-bollard-gray">
-                    Response · 201 Created (200 on duplicate key, 409 on payload mismatch)
+                    Response · 201 Created (200 matching key, 409 conflict, 400 invalid)
                   </div>
                   <div class="code-block relative overflow-hidden rounded-lg bg-slate-navy">
                     <button
@@ -570,10 +356,7 @@ node test.js</code></pre>
                 <h3 class="font-mono text-base font-semibold text-slate-navy">/jobs/:jobId</h3>
               </div>
               <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Returns the stored job record including <code class="font-mono text-xs text-slate-navy">status</code>,
-                <code class="font-mono text-xs text-slate-navy">attempts</code>,
-                <code class="font-mono text-xs text-slate-navy">lastAttemptStatusCode</code>, and
-                <code class="font-mono text-xs text-slate-navy">lastAttemptDuration</code> (ms). Returns <code class="font-mono text-xs text-slate-navy">404</code> if not found.
+                Returns the job record, attempt count, last HTTP status code, and attempt duration in ms (<code class="font-mono text-xs text-slate-navy">404</code> if missing).
               </p>
 
               <div class="mt-4">
@@ -616,12 +399,7 @@ node test.js</code></pre>
                 <h3 class="font-mono text-base font-semibold text-slate-navy">/stats</h3>
               </div>
               <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Reads current queue lengths from Redis (<code class="font-mono text-xs text-slate-navy">LLEN</code> on
-                <code class="font-mono text-xs text-slate-navy">waiting</code>,
-                <code class="font-mono text-xs text-slate-navy">processing</code>,
-                <code class="font-mono text-xs text-slate-navy">dead</code>;
-                <code class="font-mono text-xs text-slate-navy">ZCARD</code> on
-                <code class="font-mono text-xs text-slate-navy">delayed</code>).
+                Current job counts across each queue.
               </p>
 
               <div class="mt-4">
@@ -654,9 +432,7 @@ node test.js</code></pre>
                 <h3 class="font-mono text-base font-semibold text-slate-navy">/health</h3>
               </div>
               <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Pings Redis and returns <code class="font-mono text-xs text-slate-navy">200</code> when connected, or
-                <code class="font-mono text-xs text-slate-navy">503</code> with
-                <code class="font-mono text-xs text-slate-navy">{ "status": "degraded", "redis": "disconnected" }</code>.
+                Checks Redis connectivity (<code class="font-mono text-xs text-slate-navy">200</code> when reachable, <code class="font-mono text-xs text-slate-navy">503</code> with <code class="font-mono text-xs text-slate-navy">status: "degraded"</code> when down).
               </p>
 
               <div class="mt-4">
@@ -690,9 +466,7 @@ node test.js</code></pre>
                 <h3 class="font-mono text-base font-semibold text-slate-navy">/jobs/:jobId/retry</h3>
               </div>
               <p class="mt-2 text-sm leading-6 text-bollard-gray">
-                Lists all jobs in <code class="font-mono text-xs text-slate-navy">harbor:queue:dead</code> or replays a
-                dead job back into <code class="font-mono text-xs text-slate-navy">waiting</code> via
-                <code class="font-mono text-xs text-slate-navy">retryDeadJob.lua</code> (resets <code class="font-mono text-xs">attempts</code> to <code class="font-mono text-xs">0</code> and clears <code class="font-mono text-xs">failedReason</code>, <code class="font-mono text-xs">deadAt</code>, and <code class="font-mono text-xs">ownershipToken</code>).
+                Lists jobs in the dead-letter queue or moves a dead job back to <code class="font-mono text-xs text-slate-navy">waiting</code> with <code class="font-mono text-xs text-slate-navy">attempts</code> reset to <code class="font-mono text-xs text-slate-navy">0</code>.
               </p>
 
               <div class="mt-4 space-y-4">
@@ -747,21 +521,18 @@ node test.js</code></pre>
           </div>
         </section>
 
-        <!-- 6. Webhook Security -->
-        <section id="webhook-security">
+        <!-- 4. Webhook Signing -->
+        <section id="webhook-signing">
           <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
-            Webhook Security (HMAC-SHA256)
+            Webhook Signing
           </h2>
           <p class="mt-2 text-sm leading-6 text-bollard-gray">
-            Before sending a request, <code class="font-mono text-xs text-slate-navy">worker.js</code> serializes
-            <code class="font-mono text-xs text-slate-navy">payload</code> once into <code class="font-mono text-xs text-slate-navy">rawBody</code>,
-            computes an HMAC-SHA256 digest over <code class="font-mono text-xs text-slate-navy">${timestamp}.${rawBody}</code>
-            using <code class="font-mono text-xs text-slate-navy">HARBOR_SIGNING_SECRET</code> (defaulting to
-            <code class="font-mono text-xs text-slate-navy">"harbor-dev-secret"</code> in dev), and appends Harbor's headers
-            after user-supplied headers so they cannot be overridden.
+            Each outgoing request signs <code class="font-mono text-xs text-slate-navy">${timestamp}.${rawBody}</code>
+            with <code class="font-mono text-xs text-slate-navy">HARBOR_SIGNING_SECRET</code> (defaulting to
+            <code class="font-mono text-xs text-slate-navy">"harbor-dev-secret"</code>) and appends Harbor headers after any custom headers so callers cannot override them.
           </p>
 
-          <div class="mt-6 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+          <div class="mt-5 overflow-x-auto rounded-lg border border-slate-200 bg-white">
             <table class="w-full text-left text-sm">
               <thead class="border-b border-slate-200 bg-dawn-mist text-xs uppercase tracking-wider text-bollard-gray">
                 <tr>
@@ -779,19 +550,19 @@ node test.js</code></pre>
                 <tr>
                   <td class="px-4 py-3 font-mono text-xs font-medium text-slate-navy">X-Harbor-Timestamp</td>
                   <td class="px-4 py-3 text-bollard-gray">
-                    Unix timestamp in milliseconds (<code class="font-mono text-xs text-slate-navy">Date.now().toString()</code>)
+                    Unix epoch milliseconds
                   </td>
                 </tr>
                 <tr>
                   <td class="px-4 py-3 font-mono text-xs font-medium text-slate-navy">X-Harbor-Job-Id</td>
                   <td class="px-4 py-3 text-bollard-gray">
-                    Stable job UUID; check this on your receiver to ignore duplicate retries
+                    Job UUID for receiver-side deduplication
                   </td>
                 </tr>
                 <tr>
                   <td class="px-4 py-3 font-mono text-xs font-medium text-slate-navy">X-Harbor-Attempt</td>
                   <td class="px-4 py-3 text-bollard-gray">
-                    1-based attempt number (<code class="font-mono text-xs text-slate-navy">"1"</code>, <code class="font-mono text-xs text-slate-navy">"2"</code>, <code class="font-mono text-xs text-slate-navy">"3"</code>)
+                    1-based attempt count (<code class="font-mono text-xs text-slate-navy">"1"</code>, <code class="font-mono text-xs text-slate-navy">"2"</code>, <code class="font-mono text-xs text-slate-navy">"3"</code>)
                   </td>
                 </tr>
               </tbody>
@@ -799,10 +570,9 @@ node test.js</code></pre>
           </div>
 
           <div class="mt-6">
-            <h3 class="text-sm font-semibold text-slate-navy">Verifying requests in Node.js</h3>
+            <h3 class="text-sm font-semibold text-slate-navy">Verify in Node.js</h3>
             <p class="mt-1 text-sm text-bollard-gray">
-              Check the timestamp age, hash <code class="font-mono text-xs text-slate-navy">${timestamp}.${rawBody}</code>
-              from the unparsed body, and compare with <code class="font-mono text-xs text-slate-navy">crypto.timingSafeEqual</code>.
+              Verify the timestamp window and raw request body using <code class="font-mono text-xs text-slate-navy">crypto.timingSafeEqual</code> before parsing JSON.
             </p>
             <div class="code-block relative mt-3 overflow-hidden rounded-lg bg-slate-navy">
               <button
@@ -834,69 +604,163 @@ function verifyHarborWebhook(req, rawBody, secret) {
           </div>
         </section>
 
-        <!-- 7. Graceful Shutdown -->
+        <!-- 5. How It Works (Internals) -->
+        <section id="how-it-works">
+          <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
+            How It Works
+          </h2>
+
+          <ul class="mt-4 space-y-3 text-sm leading-6 text-bollard-gray">
+            <li>
+              <span class="font-semibold text-slate-navy">Redis keys &amp; Lua scripts:</span>
+              Job payloads live in <code class="font-mono text-xs text-slate-navy">harbor:job:&lt;jobId&gt;</code> hashes.
+              Queue lists (<code class="font-mono text-xs text-slate-navy">waiting</code>, <code class="font-mono text-xs text-slate-navy">processing</code>, <code class="font-mono text-xs text-slate-navy">dead</code>)
+              and sorted sets (<code class="font-mono text-xs text-slate-navy">delayed</code>, <code class="font-mono text-xs text-slate-navy">leases</code>)
+              are updated atomically via <code class="font-mono text-xs text-slate-navy">createJob.lua</code>,
+              <code class="font-mono text-xs text-slate-navy">claimJob.lua</code>,
+              <code class="font-mono text-xs text-slate-navy">promoteJob.lua</code>,
+              <code class="font-mono text-xs text-slate-navy">recoverJob.lua</code>, and
+              <code class="font-mono text-xs text-slate-navy">retryDeadJob.lua</code>.
+            </li>
+            <li>
+              <span class="font-semibold text-slate-navy">Lease fencing:</span>
+              <code class="font-mono text-xs text-slate-navy">claimJob.lua</code> writes a UUID
+              <code class="font-mono text-xs text-slate-navy">ownershipToken</code> and a lease at
+              <code class="font-mono text-xs text-slate-navy">now + timeoutMs + 10000</code> in
+              <code class="font-mono text-xs text-slate-navy">harbor:queue:leases</code>. Workers verify their token on
+              every state update so an expired worker cannot clobber a job reclaimed by <code class="font-mono text-xs text-slate-navy">recoverJob.lua</code>.
+            </li>
+            <li>
+              <span class="font-semibold text-slate-navy">Retries &amp; dead-letter routing:</span>
+              Permanent <code class="font-mono text-xs text-slate-navy">4xx</code> errors (except <code class="font-mono text-xs text-slate-navy">408</code> and <code class="font-mono text-xs text-slate-navy">429</code>)
+              go straight to <code class="font-mono text-xs text-slate-navy">dead</code>. Retryable failures schedule into
+              <code class="font-mono text-xs text-slate-navy">delayed</code> with equal jitter (<code class="font-mono text-xs text-slate-navy">1000 * 2^(attempts - 1) * (0.5 + rand * 0.5)</code> ms),
+              and a 1-second worker scheduler promotes due retries and reclaims expired leases.
+            </li>
+            <li>
+              <span class="font-semibold text-slate-navy">Idempotency:</span>
+              When <code class="font-mono text-xs text-slate-navy">idempotencyKey</code> is supplied, Harbor hashes
+              <code class="font-mono text-xs text-slate-navy">{ url, method, headers, payload, timeoutMs }</code> into
+              <code class="font-mono text-xs text-slate-navy">harbor:idempotency:&lt;key&gt;</code>; omitted keys skip
+              lookup and storage. Receivers deduplicate deliveries using <code class="font-mono text-xs text-slate-navy">X-Harbor-Job-Id</code>.
+            </li>
+          </ul>
+
+          <!-- Job Lifecycle Stepper -->
+          <div class="mt-6 rounded-lg border border-slate-200 bg-white p-5 sm:p-6">
+            <div class="overflow-x-auto pb-2">
+              <div class="flex min-w-[620px] items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-state="waiting"
+                  class="lifecycle-node flex flex-col items-center rounded-lg border border-signal-cyan bg-signal-cyan/10 px-3.5 py-2.5 text-center transition-colors"
+                >
+                  <span class="font-mono text-xs font-semibold text-slate-navy">waiting</span>
+                  <span class="mt-0.5 text-[11px] text-bollard-gray">FIFO list</span>
+                </button>
+
+                <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
+
+                <button
+                  type="button"
+                  data-state="processing"
+                  class="lifecycle-node flex flex-col items-center rounded-lg border border-slate-200 bg-dawn-mist px-3.5 py-2.5 text-center transition-colors hover:border-slate-300"
+                >
+                  <span class="font-mono text-xs font-semibold text-slate-navy">processing</span>
+                  <span class="mt-0.5 text-[11px] text-bollard-gray">with fixed lease</span>
+                </button>
+
+                <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
+
+                <div class="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    data-state="completed"
+                    class="lifecycle-node flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-dawn-mist px-3 py-1.5 text-left transition-colors hover:border-slate-300"
+                  >
+                    <span class="font-mono text-xs font-semibold text-slate-navy">completed</span>
+                    <span class="text-[11px] text-bollard-gray">2xx</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-state="delayed"
+                    class="lifecycle-node flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-dawn-mist px-3 py-1.5 text-left transition-colors hover:border-slate-300"
+                  >
+                    <span class="font-mono text-xs font-semibold text-slate-navy">delayed</span>
+                    <span class="text-[11px] text-bollard-gray">equal jitter</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-state="dead"
+                    class="lifecycle-node flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-dawn-mist px-3 py-1.5 text-left transition-colors hover:border-slate-300"
+                  >
+                    <span class="font-mono text-xs font-semibold text-slate-navy">dead</span>
+                    <span class="text-[11px] text-bollard-gray">DLQ</span>
+                  </button>
+                </div>
+
+                <span class="font-mono text-xs text-bollard-gray" aria-hidden="true">→</span>
+
+                <button
+                  type="button"
+                  data-state="replayed"
+                  class="lifecycle-node flex flex-col items-center rounded-lg border border-slate-200 bg-dawn-mist px-3.5 py-2.5 text-center transition-colors hover:border-slate-300"
+                >
+                  <span class="font-mono text-xs font-semibold text-slate-navy">replayed</span>
+                  <span class="mt-0.5 text-[11px] text-bollard-gray">back to waiting</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="mt-5 rounded-md border border-slate-200 bg-dawn-mist p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span id="lifecycle-title" class="font-mono text-sm font-semibold text-slate-navy">waiting</span>
+                <span id="lifecycle-key" class="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-xs text-bollard-gray">
+                  harbor:queue:waiting (LIST)
+                </span>
+              </div>
+              <p id="lifecycle-desc" class="mt-2 text-sm leading-6 text-bollard-gray">
+                Queued job IDs waiting to be popped by a worker via claimJob.lua.
+              </p>
+              <div class="mt-2.5 font-mono text-xs text-bollard-gray">
+                <span class="font-semibold text-slate-navy">Next:</span>
+                <span id="lifecycle-transitions">processing (claimJob.lua)</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. Graceful Shutdown -->
         <section id="graceful-shutdown">
           <h2 class="font-heading text-2xl font-bold tracking-tight text-slate-navy">
             Graceful Shutdown
           </h2>
           <p class="mt-2 text-sm leading-6 text-bollard-gray">
-            In <code class="font-mono text-xs text-slate-navy">src/workers/index.js</code>, Harbor catches
-            <code class="font-mono text-xs text-slate-navy">SIGINT</code> and
-            <code class="font-mono text-xs text-slate-navy">SIGTERM</code> so active requests finish before the process exits:
+            On <code class="font-mono text-xs text-slate-navy">SIGINT</code> or
+            <code class="font-mono text-xs text-slate-navy">SIGTERM</code>, the worker process shuts down without dropping active requests:
           </p>
 
-          <ol class="mt-4 space-y-2.5 border-l-2 border-slate-200 pl-5 text-sm leading-6 text-bollard-gray">
-            <li>
-              Sets <code class="font-mono text-xs text-slate-navy">isShuttingDown = true</code>, which stops the worker loop
-              from calling <code class="font-mono text-xs text-slate-navy">processJob()</code> again and stops the scheduler loop.
-            </li>
-            <li>
-              Waits for in-flight HTTP deliveries and any active scheduler/recovery Redis call via
-              <code class="font-mono text-xs text-slate-navy">Promise.allSettled([...runningJobs, schedulerPromise])</code>.
-            </li>
-            <li>
-              Closes the Redis client cleanly with <code class="font-mono text-xs text-slate-navy">await redis.quit()</code> and exits <code class="font-mono text-xs text-slate-navy">0</code>.
-            </li>
-          </ol>
-
-          <div class="code-block relative mt-5 overflow-hidden rounded-lg bg-slate-navy">
-            <button
-              type="button"
-              class="copy-btn absolute right-3 top-3 rounded border border-slate-700 bg-slate-800/90 px-2.5 py-1 font-mono text-[11px] text-slate-200 transition hover:border-signal-cyan hover:text-white"
-            >
-              Copy
-            </button>
-            <pre class="overflow-x-auto p-4 pr-20 font-mono text-xs leading-6 text-slate-100"><code>async function shutdown(signal) {
-  if (isShuttingDown) return;
-  isShuttingDown = true;
-
-  await Promise.allSettled([...runningJobs, schedulerPromise]);
-  await redis.quit();
-  process.exit(0);
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));</code></pre>
-          </div>
+          <ul class="mt-3 space-y-2 border-l-2 border-slate-200 pl-5 text-sm leading-6 text-bollard-gray">
+            <li>Stops claiming new jobs and halts the scheduler loop.</li>
+            <li>Waits for all in-flight <code class="font-mono text-xs text-slate-navy">runningJobs</code> and any active scheduler pass via <code class="font-mono text-xs text-slate-navy">Promise.allSettled</code>.</li>
+            <li>Closes the Redis connection cleanly with <code class="font-mono text-xs text-slate-navy">redis.quit()</code> and exits <code class="font-mono text-xs text-slate-navy">0</code>.</li>
+          </ul>
         </section>
 
         <!-- Footer -->
         <footer class="border-t border-slate-200 pt-8 pb-4">
-          <div class="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
+          <div class="flex items-center justify-between">
             <div class="flex items-center gap-3">
               <img
                 src="./assets/harbor-logo.jpg"
                 alt="Harbor"
-                class="h-11 w-11 rounded-lg border border-slate-200/80 bg-[#F5F9FC] object-contain"
+                class="h-10 w-10 rounded-lg border border-slate-200/80 bg-[#F5F9FC] object-contain"
               />
-              <div>
-                <div class="font-heading text-sm font-semibold text-slate-navy">Harbor</div>
-                <div class="text-xs text-bollard-gray">Redis-backed job &amp; webhook queue</div>
-              </div>
+              <span class="font-heading text-sm font-semibold text-slate-navy">Harbor</span>
             </div>
-            <div class="font-mono text-xs text-bollard-gray">
-              Node.js · Express · Redis Lua
-            </div>
+            <span class="font-mono text-xs text-bollard-gray">v1.0.0</span>
           </div>
         </footer>
 
@@ -1001,37 +865,37 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));</code></pre>
         waiting: {
           title: "waiting",
           key: "harbor:queue:waiting (LIST)",
-          desc: 'Created, promoted, and replayed job IDs wait here. Workers pop from the head via claimJob.lua, skipping any stale ID whose hash status is no longer "waiting".',
+          desc: "Queued job IDs waiting to be popped by a worker via claimJob.lua.",
           transitions: "processing (claimJob.lua)",
         },
         processing: {
-          title: "processing (with lease)",
+          title: "processing (with fixed lease)",
           key: "harbor:queue:processing (LIST) + harbor:queue:leases (ZSET)",
-          desc: "Worker sets a UUID ownershipToken and a fixed lease (now + timeoutMs + 10000), increments attempts, and sends the webhook with AbortSignal.timeout(timeoutMs). Expired leases are reclaimed by recoverJob.lua.",
+          desc: "Holds an ownershipToken and a fixed lease (now + timeoutMs + 10000) while sending the HTTP request. Expired leases are reclaimed by recoverJob.lua.",
           transitions: "completed | delayed | dead (or waiting via recoverJob.lua)",
         },
         completed: {
           title: "completed",
           key: "harbor:job:<jobId> (HASH status=completed)",
-          desc: "Target returned 2xx. Worker checks ownershipToken, writes completedAt, lastAttemptDuration, lastAttemptStatusCode, and lastAttemptedAt, then removes the ID from processing and leases.",
+          desc: "Target returned 2xx. Worker verifies ownershipToken, records timing/status, and removes the job from processing and leases.",
           transitions: "Done",
         },
         delayed: {
           title: "delayed (retry with equal jitter)",
           key: "harbor:queue:delayed (ZSET scored by retryAt)",
-          desc: "Retryable error (5xx, 429, 408, or network/timeout) with attempts < maxAttempts. Scheduler checks every 1s and runs promoteJob.lua once retryAt <= now.",
+          desc: "Retryable error with attempts < maxAttempts. Scheduler promotes due jobs back to waiting every 1s via promoteJob.lua.",
           transitions: "waiting (promoteJob.lua)",
         },
         dead: {
           title: "dead (DLQ)",
           key: "harbor:queue:dead (LIST)",
-          desc: "Non-retryable 4xx on attempt 1, attempts >= maxAttempts, or expired lease on the last attempt. Stored with failedReason and deadAt; inspect via GET /jobs/dead.",
+          desc: "Non-retryable 4xx on attempt 1, exhausted maxAttempts, or expired lease on the final attempt.",
           transitions: "replayed (POST /jobs/:jobId/retry)",
         },
         replayed: {
           title: "replayed",
           key: "retryDeadJob.lua → harbor:queue:waiting",
-          desc: "POST /jobs/:jobId/retry runs retryDeadJob.lua: removes the job from dead/leases/processing, resets attempts to 0, deletes failedReason/deadAt/ownershipToken, and pushes it back to waiting.",
+          desc: "POST /jobs/:jobId/retry clears failure fields, resets attempts to 0, and re-enqueues the job into waiting.",
           transitions: "waiting → processing",
         },
       };
